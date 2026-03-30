@@ -1,0 +1,52 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "coworker3"
+version = "0.1.0"
+description = "Generic multi-agent AI coworker system with RAG, HITL, and session persistence"
+requires-python = ">=3.11"
+
+dependencies = [
+    # OpenAI Agents SDK — Agent, Runner, function_tool, RunContextWrapper
+    "openai-agents>=0.0.7",
+
+    # OpenAI client — embeddings and completions
+    "openai>=1.30.0",
+
+    # Pydantic v2 — data models and structured output
+    "pydantic>=2.7.0",
+
+    # Pydantic Settings — .env loading and config validation
+    "pydantic-settings>=2.3.0",
+
+    # ChromaDB — persistent vector store for RAG
+    "chromadb>=0.5.0",
+
+    # Rich — terminal UI (console, tables, markdown, progress)
+    "rich>=13.7.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.23.0",
+    "mypy>=1.10.0",
+    "ruff>=0.4.0",
+]
+
+[project.scripts]
+coworker = "main:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["."]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.mypy]
+python_version = "3.11"
+strict = false
+ignore_missing_imports = true
