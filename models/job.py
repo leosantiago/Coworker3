@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import uuid
 from datetime import datetime
 from enum import Enum
 from typing import Any, Optional
@@ -10,6 +9,7 @@ from typing import Any, Optional
 from pydantic import BaseModel, Field
 
 from models.plan import Plan, TaskStatus
+from utils.id_generator import generate_job_id
 
 
 class JobStatus(str, Enum):
@@ -69,7 +69,7 @@ class JobState(BaseModel):
     history. It is serialised to JSON and reloaded on session resume.
     """
 
-    job_id: str = Field(default_factory=lambda: str(uuid.uuid4())[:12])
+    job_id: str = Field(default_factory=generate_job_id)
     description: str
     status: JobStatus = JobStatus.INITIALIZED
     workflow_phase: WorkflowPhase = WorkflowPhase.IDLE
