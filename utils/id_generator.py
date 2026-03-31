@@ -1,41 +1,41 @@
 """
-Human-readable job ID generator.
+Sequential job ID generator.
 
-Produces IDs in the form  <adjective>-<noun>-<NN>
-e.g.  swift-river-07,  bold-falcon-23,  calm-harbor-14
-
-~90 000 unique combinations — more than enough for a personal coworker tool.
+Scans the sessions directory for existing IDs and returns the next one.
+IDs have the form  job-001, job-002, job-003, ...
 """
 
 from __future__ import annotations
 
-import random
-
-_ADJECTIVES = [
-    "bold", "bright", "calm", "clean", "clear", "cool", "crisp", "deep",
-    "fast", "firm", "fresh", "grand", "keen", "light", "neat", "quick",
-    "sharp", "smart", "smooth", "steady", "still", "strong", "swift",
-    "warm", "wide", "wise", "brave", "quiet", "eager", "vivid",
-]
-
-_NOUNS = [
-    "bay", "brook", "canyon", "cedar", "cliff", "cloud", "coast", "creek",
-    "dawn", "delta", "dune", "ember", "falcon", "field", "fjord", "forest",
-    "glade", "grove", "harbor", "haven", "hill", "horizon", "island",
-    "lake", "meadow", "mesa", "peak", "pine", "plain", "reef",
-    "ridge", "river", "rock", "shore", "sky", "slope", "stone", "storm",
-    "summit", "tide", "trail", "vale", "valley", "wave", "wind",
-]
+from pathlib import Path
 
 
-def generate_job_id() -> str:
+def generate_job_id(sessions_dir: str = "sessions") -> str:
     """
-    Return a unique, human-readable job ID.
+    Return the next sequential job ID.
 
-    Format:  <adjective>-<noun>-<NN>
-    Example: swift-river-07
+    Scans the sessions directory for files named job-NNN.json and returns
+    the next unused number. Starts at job-001 if no sessions exist yet.
+
+    Args:
+        sessions_dir: Path to the directory that stores session JSON files.
     """
-    adj  = random.choice(_ADJECTIVES)
-    noun = random.choice(_NOUNS)
-    num  = random.randint(1, 99)
-    return f"{adj}-{noun}-{num:02d}"
+    path = Path(sessions_dir)
+    used: set[int] = set()
+
+    if path.exists():
+        for f in path.glob("job-*.json"):
+            # Filename format: job-NNN.json  (no checkpoint suffix)
+            stem = f.stem  # e.g. "job-007"
+            parts = stem.split("-")
+            if len(parts) == 2:
+                try:
+                    used.add(int(parts[1]))
+                except ValueError:
+                    pass
+
+    next_num = 1
+    while next_num in used:
+        next_num += 1
+
+    return f"job-{next_num:03d}"
