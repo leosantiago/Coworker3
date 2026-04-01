@@ -2,23 +2,34 @@
 Planner Agent — decomposes a job description into a structured task plan.
 
 This agent is called as a service (not via SDK handoff). It uses structured
-output (output_type=Plan) so the result is always a validated Pydantic object.
+output (output_type=PlanWithPhases) so the result is always a validated Pydantic
+object that includes both the task list and the job-specific domain phases.
 """
 
 from __future__ import annotations
 
 from agents import Agent, Runner
 
-from models.plan import Plan
+from models.plan import Plan, PlanWithPhases
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
 
 _PLANNER_INSTRUCTIONS = """
 You are an expert task planner. Given a job description, decompose it into a
-clear, structured, actionable sequence of tasks.
+clear, structured, actionable sequence of tasks AND define the domain phases
+appropriate for this specific job.
 
-RULES:
+PHASE RULES:
+- Define between 2 and 6 meaningful domain phases that reflect the natural
+  stages of THIS job (e.g. "Discovery", "Analysis", "Design", "Implementation",
+  "Testing", "Delivery").
+- Phase names must be unique, title-cased, and meaningful to the user.
+- Assign every task to exactly one phase using the task's "phase" field.
+- Tasks should be grouped so that all tasks in an earlier phase logically
+  precede tasks in a later phase.
+
+TASK RULES:
 - Generate between 3 and 10 tasks for most jobs. Prefer fewer, well-defined tasks.
 - Assign a short unique ID to each task: "task-1", "task-2", etc.
 - Use dependencies to express ordering constraints, not just sequential numbering.
@@ -30,8 +41,8 @@ RULES:
   ExpertAgent, or null if the Orchestrator should handle it directly.
 
 OUTPUT:
-Return a JSON object that matches the Plan schema exactly. Do not include any
-explanatory text — only the JSON object.
+Return a JSON object that matches the PlanWithPhases schema exactly. Do not include
+any explanatory text — only the JSON object.
 """.strip()
 
 
@@ -49,13 +60,13 @@ class PlannerAgent:
         self._agent = Agent(
             name="Planner",
             instructions=_PLANNER_INSTRUCTIONS,
-            output_type=Plan,
+            output_type=PlanWithPhases,
             model=model,
         )
 
     async def generate_plan(
         self, job_description: str, rag_context: str | None = None
-    ) -> Plan:
+    ) -> PlanWithPhases:
         """
         Generate a task plan for the given job description.
 
@@ -66,7 +77,7 @@ class PlannerAgent:
                              Planner can follow any stored instructions or constraints.
 
         Returns:
-            A validated Plan object with all tasks populated.
+            A validated PlanWithPhases object with tasks and domain phases.
         """
         logger.info("Generating plan for job: %s", job_description[:80])
 
@@ -82,20 +93,25 @@ class PlannerAgent:
             prompt = f"Job description:\n{job_description}"
 
         result = await Runner.run(self._agent, prompt)
-        plan: Plan = result.final_output
-        logger.info("Plan generated with %d tasks", len(plan.tasks))
+        plan: PlanWithPhases = result.final_output
+        logger.info(
+            "Plan generated with %d tasks across %d phases: %s",
+            len(plan.tasks),
+            len(plan.workflow_definition.phases),
+            plan.workflow_definition.phases,
+        )
         return plan
 
-    async def refine_plan(self, current_plan: Plan, feedback: str) -> Plan:
+    async def refine_plan(self, current_plan: Plan, feedback: str) -> PlanWithPhases:
         """
         Revise an existing plan based on user feedback.
 
         Args:
-            current_plan: The plan to revise.
+            current_plan: The plan to revise (Plan or PlanWithPhases).
             feedback:     User instructions describing the desired changes.
 
         Returns:
-            A new validated Plan object incorporating the feedback.
+            A new validated PlanWithPhases object incorporating the feedback.
         """
         logger.info("Refining plan based on feedback: %s", feedback[:80])
         plan_json = current_plan.model_dump_json(indent=2)
@@ -105,6 +121,6 @@ class PlannerAgent:
             f"Produce a revised plan that addresses the feedback."
         )
         result = await Runner.run(self._agent, prompt)
-        revised: Plan = result.final_output
+        revised: PlanWithPhases = result.final_output
         logger.info("Revised plan has %d tasks", len(revised.tasks))
         return revised

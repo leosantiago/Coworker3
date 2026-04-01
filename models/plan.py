@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class TaskStatus(str, Enum):
@@ -50,6 +50,11 @@ class Task(BaseModel):
         default=True,
         description="Whether human approval is required before executing this task",
     )
+    phase: Optional[str] = Field(
+        default=None,
+        description="Name of the domain phase this task belongs to (e.g. 'Discovery'). "
+                    "Must match a phase name in the WorkflowDefinition when one is provided.",
+    )
     status: TaskStatus = Field(default=TaskStatus.PENDING)
     result: Optional[str] = None
     artifacts: list[str] = Field(default_factory=list)
@@ -88,3 +93,69 @@ class Plan(BaseModel):
             t.status in (TaskStatus.COMPLETED, TaskStatus.SKIPPED)
             for t in self.tasks
         )
+
+
+class WorkflowDefinition(BaseModel):
+    """
+    Job-specific domain phases defined by the Planner.
+
+    Phases are ordered; the job advances through them as tasks complete.
+    Each phase name must be unique and non-empty.
+
+    Example:
+        phases = ["Discovery", "Analysis", "Implementation", "Review"]
+    """
+
+    phases: list[str] = Field(
+        description="Ordered list of domain phase names for this job.",
+        min_length=1,
+    )
+
+    @model_validator(mode="after")
+    def _phases_unique_and_nonempty(self) -> "WorkflowDefinition":
+        cleaned = [p.strip() for p in self.phases]
+        if any(p == "" for p in cleaned):
+            raise ValueError("Phase names must be non-empty strings.")
+        if len(cleaned) != len(set(cleaned)):
+            raise ValueError("Phase names must be unique.")
+        self.phases = cleaned
+        return self
+
+    def index_of(self, phase_name: str) -> int:
+        """Return the 0-based index of a phase, or -1 if not found."""
+        try:
+            return self.phases.index(phase_name)
+        except ValueError:
+            return -1
+
+    def next_phase(self, current: str) -> Optional[str]:
+        """Return the phase after *current*, or None if *current* is the last."""
+        idx = self.index_of(current)
+        if idx == -1 or idx + 1 >= len(self.phases):
+            return None
+        return self.phases[idx + 1]
+
+
+class PlanWithPhases(Plan):
+    """
+    A Plan that also carries a WorkflowDefinition.
+
+    The Planner returns this when the job warrants domain-specific phases.
+    Each Task's *phase* field should name one of the phases in
+    *workflow_definition*.
+    """
+
+    workflow_definition: WorkflowDefinition = Field(
+        description="Ordered domain phases for this job."
+    )
+
+    @model_validator(mode="after")
+    def _tasks_reference_valid_phases(self) -> "PlanWithPhases":
+        valid = set(self.workflow_definition.phases)
+        for task in self.tasks:
+            if task.phase is not None and task.phase not in valid:
+                raise ValueError(
+                    f"Task '{task.id}' references unknown phase '{task.phase}'. "
+                    f"Valid phases: {sorted(valid)}"
+                )
+        return self

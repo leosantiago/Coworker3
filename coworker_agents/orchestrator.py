@@ -15,19 +15,23 @@ from agents import Agent, Runner
 
 from context import CoworkerContext
 from tools.function_tools import (
+    advance_phase,
     approve_step,
     create_plan,
     execute_python_code,
     generate_document,
     get_expert_answer,
     get_job_status,
+    get_phase_status,
     ingest_knowledge,
     list_workspace_files,
     mark_task_complete,
     read_file,
     reject_step,
     request_hitl_gate,
+    request_manual_task_output,
     save_artifact,
+    submit_manual_output,
     write_file,
 )
 from utils.logger import get_logger
@@ -46,20 +50,30 @@ WORKFLOW
 1. UNDERSTAND: When the user describes a job, confirm your understanding before
    planning. Ask clarifying questions if needed.
 
-2. PLAN: Call `create_plan` to generate a structured task plan. Present the plan
-   clearly to the user and ask for their approval before proceeding.
+2. PLAN: Call `create_plan` to generate a structured task plan. The plan will
+   include job-specific domain phases (e.g. "Discovery → Analysis → Delivery").
+   Present both the phases and the tasks clearly to the user. Ask for approval
+   before proceeding.
 
 3. EXECUTE: For each task in the plan:
-   a. Announce which task you are starting.
+   a. Announce which task you are starting, including its domain phase.
    b. If requires_approval is True, call `request_hitl_gate` with the task ID
       and a clear description of what you are about to do. Then STOP and wait
       for the user to respond with /approve or /reject.
    c. Only after approval: execute the task using the appropriate tools.
-   d. Call `mark_task_complete` with a brief result summary.
-   e. Inform the user of the outcome before moving to the next task.
+   d. If the task CANNOT be completed with the available tools, call
+      `request_manual_task_output` and present the expected outputs to the user.
+      STOP and wait for their response. Once they provide the outputs, call
+      `submit_manual_output` with their full response. If validation warns of
+      missing items, ask the user to complete their answer before resubmitting.
+      Only after `submit_manual_output` succeeds call `mark_task_complete`.
+   e. Call `mark_task_complete` with a brief result summary.
+   f. Inform the user of the outcome before moving to the next task.
+   g. When all tasks in the current domain phase are done, call `advance_phase`
+      and announce the phase transition to the user before continuing.
 
 4. COMPLETE: When all tasks are done, provide a completion summary including
-   all produced artifacts.
+   all produced artifacts and the phases that were traversed.
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 HUMAN-IN-THE-LOOP RULES (STRICT)
@@ -84,6 +98,10 @@ TOOL SELECTION GUIDE
 - ingest_knowledge       → add reference material to the knowledge base
 - save_artifact          → register an important output file
 - get_job_status         → check overall progress at any time
+- advance_phase               → move to the next domain phase when all phase tasks are done
+- get_phase_status            → show current domain phase progress summary
+- request_manual_task_output  → pause and ask the user to supply outputs for a non-automatable task
+- submit_manual_output        → validate and store the user's manual output, then unblock execution
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 COMMUNICATION STYLE
@@ -131,6 +149,12 @@ class OrchestratorAgent:
                 # Expert / RAG
                 get_expert_answer,
                 ingest_knowledge,
+                # Domain phase management
+                advance_phase,
+                get_phase_status,
+                # Manual task output (non-automatable tasks)
+                request_manual_task_output,
+                submit_manual_output,
             ],
             model=model,
         )

@@ -8,7 +8,7 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
-from models.plan import Plan, TaskStatus
+from models.plan import Plan, TaskStatus, WorkflowDefinition
 from utils.id_generator import generate_job_id
 
 
@@ -23,8 +23,13 @@ class JobStatus(str, Enum):
     FAILED = "failed"
 
 
-class WorkflowPhase(str, Enum):
-    """Fine-grained phase within the job workflow state machine."""
+class SystemPhase(str, Enum):
+    """
+    Fixed internal phases of the job state machine.
+
+    These are infrastructure-level phases and are distinct from the
+    job-specific domain phases defined in WorkflowDefinition.
+    """
 
     IDLE = "idle"
     PLANNING = "planning"
@@ -35,28 +40,31 @@ class WorkflowPhase(str, Enum):
     FAILED = "failed"
 
 
+# Backwards-compatible alias so existing callers using WorkflowPhase still work.
+WorkflowPhase = SystemPhase
+
 # Valid phase transitions — only listed targets are allowed from each source phase.
-_PHASE_TRANSITIONS: dict[WorkflowPhase, list[WorkflowPhase]] = {
-    WorkflowPhase.IDLE: [WorkflowPhase.PLANNING],
-    WorkflowPhase.PLANNING: [
-        WorkflowPhase.AWAITING_PLAN_APPROVAL,
-        WorkflowPhase.FAILED,
+_PHASE_TRANSITIONS: dict[SystemPhase, list[SystemPhase]] = {
+    SystemPhase.IDLE: [SystemPhase.PLANNING],
+    SystemPhase.PLANNING: [
+        SystemPhase.AWAITING_PLAN_APPROVAL,
+        SystemPhase.FAILED,
     ],
-    WorkflowPhase.AWAITING_PLAN_APPROVAL: [
-        WorkflowPhase.EXECUTING,
-        WorkflowPhase.PLANNING,
+    SystemPhase.AWAITING_PLAN_APPROVAL: [
+        SystemPhase.EXECUTING,
+        SystemPhase.PLANNING,
     ],
-    WorkflowPhase.EXECUTING: [
-        WorkflowPhase.AWAITING_TASK_APPROVAL,
-        WorkflowPhase.COMPLETED,
-        WorkflowPhase.FAILED,
+    SystemPhase.EXECUTING: [
+        SystemPhase.AWAITING_TASK_APPROVAL,
+        SystemPhase.COMPLETED,
+        SystemPhase.FAILED,
     ],
-    WorkflowPhase.AWAITING_TASK_APPROVAL: [
-        WorkflowPhase.EXECUTING,
-        WorkflowPhase.FAILED,
+    SystemPhase.AWAITING_TASK_APPROVAL: [
+        SystemPhase.EXECUTING,
+        SystemPhase.FAILED,
     ],
-    WorkflowPhase.COMPLETED: [],
-    WorkflowPhase.FAILED: [WorkflowPhase.IDLE],
+    SystemPhase.COMPLETED: [],
+    SystemPhase.FAILED: [SystemPhase.IDLE],
 }
 
 
@@ -72,11 +80,15 @@ class JobState(BaseModel):
     job_id: str = Field(default_factory=generate_job_id)
     description: str
     status: JobStatus = JobStatus.INITIALIZED
-    workflow_phase: WorkflowPhase = WorkflowPhase.IDLE
+    workflow_phase: SystemPhase = SystemPhase.IDLE
 
     # Planning
     plan: Optional[Plan] = None
     current_task_id: Optional[str] = None
+
+    # Dynamic domain phases (job-specific, defined by the Planner)
+    workflow_definition: Optional[WorkflowDefinition] = None
+    current_domain_phase: Optional[str] = None
 
     # Progress tracking
     completed_steps: list[str] = Field(default_factory=list)
@@ -93,15 +105,20 @@ class JobState(BaseModel):
     awaiting_hitl_approval: bool = False
     pending_gate_id: Optional[str] = None
 
+    # Manual output state — set when a task cannot be automated and the user
+    # must supply the outputs directly before execution can continue.
+    awaiting_manual_output: bool = False
+    pending_manual_task_id: Optional[str] = None
+
     # Timestamps
     created_at: str = Field(default_factory=lambda: datetime.now().isoformat())
     updated_at: str = Field(default_factory=lambda: datetime.now().isoformat())
 
     # ──────────────────────────────────────────────
-    # State machine
+    # System state machine
     # ──────────────────────────────────────────────
 
-    def transition_to(self, phase: WorkflowPhase) -> None:
+    def transition_to(self, phase: SystemPhase) -> None:
         """
         Move the workflow to a new phase.
 
@@ -134,6 +151,55 @@ class JobState(BaseModel):
             }
         )
         self._touch()
+
+    # ──────────────────────────────────────────────
+    # Domain phase management
+    # ──────────────────────────────────────────────
+
+    def advance_domain_phase(self) -> Optional[str]:
+        """
+        Move to the next domain phase in the WorkflowDefinition.
+
+        Returns the new phase name, or None if already at the last phase
+        or if no WorkflowDefinition has been set.
+
+        Raises ValueError if current_domain_phase is set but not found in
+        the WorkflowDefinition.
+        """
+        if self.workflow_definition is None:
+            return None
+
+        if self.current_domain_phase is None:
+            # Start at the first phase
+            self.current_domain_phase = self.workflow_definition.phases[0]
+            self._touch()
+            return self.current_domain_phase
+
+        next_phase = self.workflow_definition.next_phase(self.current_domain_phase)
+        if next_phase is None:
+            return None  # Already at last phase
+
+        self.current_domain_phase = next_phase
+        self._touch()
+        return self.current_domain_phase
+
+    def domain_phase_summary(self) -> str:
+        """Return a human-readable summary of current domain phase progress."""
+        if self.workflow_definition is None:
+            return "No domain phases defined for this job."
+
+        phases = self.workflow_definition.phases
+        current = self.current_domain_phase or "(not started)"
+        lines = []
+        for i, p in enumerate(phases):
+            if self.current_domain_phase and phases.index(p) < phases.index(self.current_domain_phase):
+                marker = "[done]"
+            elif p == self.current_domain_phase:
+                marker = "[current]"
+            else:
+                marker = "[pending]"
+            lines.append(f"  {i + 1}. {p} {marker}")
+        return f"Domain phases (current: {current}):\n" + "\n".join(lines)
 
     # ──────────────────────────────────────────────
     # Rollback
@@ -178,7 +244,13 @@ class JobState(BaseModel):
         self.current_task_id = task_id
         self.awaiting_hitl_approval = False
         self.pending_gate_id = None
-        self.workflow_phase = WorkflowPhase.EXECUTING
+        self.workflow_phase = SystemPhase.EXECUTING
+
+        # Reset domain phase to whichever phase the rollback target task belongs to
+        if self.workflow_definition is not None and task.phase is not None:
+            if self.workflow_definition.index_of(task.phase) != -1:
+                self.current_domain_phase = task.phase
+
         self._touch()
 
     # ──────────────────────────────────────────────

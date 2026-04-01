@@ -36,6 +36,7 @@ from storage.session_manager import SessionManager
 from tools.code_executor import CodeExecutorTool
 from tools.document_generator import DocumentGeneratorTool
 from tools.file_manager import FileManagerTool
+from utils.document_reader import read_document
 from utils.logger import setup_logging
 
 console = Console()
@@ -394,17 +395,25 @@ async def main() -> None:
     if job_state.conversation_history:
         ctx.conversation_history = job_state.conversation_history
 
-    # --load-kb: ingest a knowledge file
+    # --load-kb: ingest a knowledge file (txt, md, pdf, docx, ...)
     if args.load_kb:
         kb_path = Path(args.load_kb)
-        if not kb_path.exists():
+        try:
+            text, fmt = read_document(kb_path)
+            if not text.strip():
+                console.print(f"[yellow]Warning: {kb_path.name} appears to be empty.[/yellow]")
+            else:
+                count = ctx.expert.ingest_knowledge(text, source=kb_path.name)
+                console.print(
+                    f"[green]Loaded {count} chunks from {kb_path.name} "
+                    f"({fmt}) into knowledge base.[/green]"
+                )
+        except FileNotFoundError:
             console.print(f"[red]Knowledge file not found: {args.load_kb}[/red]")
-        else:
-            text = kb_path.read_text(encoding="utf-8", errors="ignore")
-            count = ctx.expert.ingest_knowledge(text, source=kb_path.name)
-            console.print(
-                f"[green]Loaded {count} chunks from {kb_path.name} into knowledge base.[/green]"
-            )
+        except ValueError as exc:
+            console.print(f"[red]{exc}[/red]")
+        except ImportError as exc:
+            console.print(f"[red]{exc}[/red]")
 
     # Run the conversation loop
     await conversation_loop(ctx, orchestrator, initial_message=initial_message)

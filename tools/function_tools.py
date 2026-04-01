@@ -72,6 +72,14 @@ async def create_plan(
     context.job_state.description = job_description
     context.job_state.status = JobStatus.PLANNING
     context.job_state.workflow_phase = WorkflowPhase.AWAITING_PLAN_APPROVAL
+
+    # Store dynamic workflow definition and initialise domain phase tracking
+    if hasattr(plan, "workflow_definition"):
+        context.job_state.workflow_definition = plan.workflow_definition
+        context.job_state.current_domain_phase = (
+            plan.workflow_definition.phases[0] if plan.workflow_definition.phases else None
+        )
+
     context.save()
 
     rag_note = (
@@ -81,10 +89,17 @@ async def create_plan(
     )
 
     lines = [f"Plan generated with {len(plan.tasks)} tasks:{rag_note}\n"]
+
+    # Show domain phases if defined
+    if hasattr(plan, "workflow_definition") and plan.workflow_definition:
+        phases_str = " → ".join(plan.workflow_definition.phases)
+        lines.append(f"Domain phases: {phases_str}\n")
+
     for task in plan.tasks:
         deps = f" (depends on: {', '.join(task.dependencies)})" if task.dependencies else ""
         approval = " [requires approval]" if task.requires_approval else ""
-        lines.append(f"  [{task.id}] {task.description}{deps}{approval}")
+        phase_tag = f" [{task.phase}]" if task.phase else ""
+        lines.append(f"  [{task.id}]{phase_tag} {task.description}{deps}{approval}")
     lines.append(
         "\nPresent this plan to the user and ask for approval before proceeding."
     )
@@ -108,16 +123,23 @@ async def get_job_status(ctx: RunContextWrapper[CoworkerContext]) -> str:
 
     lines = [
         f"Job: {state.description}",
-        f"Status: {state.status.value} | Phase: {state.workflow_phase.value}",
+        f"Status: {state.status.value} | System phase: {state.workflow_phase.value}",
         f"Progress: {completed}/{total} tasks completed",
         "",
-        "Tasks:",
     ]
+
+    # Domain phase summary (if defined)
+    if state.workflow_definition:
+        lines.append(state.domain_phase_summary())
+        lines.append("")
+
+    lines.append("Tasks:")
     for task in state.plan.tasks:
         marker = {"completed": "✓", "in_progress": "→", "skipped": "↷", "failed": "✗"}.get(
             task.status.value, "○"
         )
-        lines.append(f"  {marker} [{task.id}] {task.description}")
+        phase_tag = f" [{task.phase}]" if task.phase else ""
+        lines.append(f"  {marker} [{task.id}]{phase_tag} {task.description}")
 
     if current:
         lines.append(f"\nNext: [{current.id}] {current.description}")
@@ -253,6 +275,12 @@ async def mark_task_complete(
         return (
             "Cannot mark task complete: a human approval gate is still open. "
             "Wait for the user to /approve or /reject first."
+        )
+
+    if context.job_state.awaiting_manual_output:
+        return (
+            "Cannot mark task complete: waiting for the user to supply manual outputs. "
+            "Call submit_manual_output once the user has provided them."
         )
 
     task = context.job_state.plan and context.job_state.plan.get_task(task_id)
@@ -438,3 +466,170 @@ async def ingest_knowledge(
 
     count = ctx.context.expert.ingest_knowledge(text, source=source)
     return f"Stored {count} knowledge chunks from source '{source}'."
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Domain phase management
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+@function_tool
+async def advance_phase(ctx: RunContextWrapper[CoworkerContext]) -> str:
+    """
+    Advance the job to the next domain phase in the workflow.
+
+    Call this after all tasks in the current domain phase are completed and
+    before starting tasks in the next phase. Returns the new phase name,
+    or a message if the job is already at the final phase.
+    """
+    context = ctx.context
+    state = context.job_state
+
+    if state.workflow_definition is None:
+        return "This job has no domain phases defined."
+
+    previous = state.current_domain_phase or "(not started)"
+    new_phase = state.advance_domain_phase()
+
+    if new_phase is None:
+        return (
+            f"Already at the final phase: '{previous}'. "
+            f"No further domain phases to advance to."
+        )
+
+    context.save()
+    return (
+        f"Advanced from phase '{previous}' to '{new_phase}'.\n\n"
+        f"{state.domain_phase_summary()}"
+    )
+
+
+@function_tool
+async def get_phase_status(ctx: RunContextWrapper[CoworkerContext]) -> str:
+    """
+    Return a summary of the current domain phase progress.
+
+    Shows all phases, marks which ones are done, the current one, and pending ones.
+    """
+    return ctx.context.job_state.domain_phase_summary()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Manual task output (human-in-the-loop for non-automatable tasks)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+@function_tool
+async def request_manual_task_output(
+    ctx: RunContextWrapper[CoworkerContext],
+    task_id: str,
+) -> str:
+    """
+    Signal that a task cannot be automated and the user must supply its outputs.
+
+    Call this when none of the available tools can carry out the task. After
+    calling this tool, present the expected outputs to the user and STOP — wait
+    for them to provide the information before continuing.
+
+    The user should supply the outputs in their next message. Once they do,
+    call submit_manual_output to store and validate them.
+    """
+    context = ctx.context
+    state = context.job_state
+
+    task = state.plan and state.plan.get_task(task_id)
+    if task is None:
+        return f"Task {task_id!r} not found in the plan."
+
+    state.awaiting_manual_output = True
+    state.pending_manual_task_id = task_id
+    context.save()
+
+    expected = task.expected_outputs
+    if expected:
+        outputs_list = "\n".join(f"  • {o}" for o in expected)
+        outputs_section = f"\n\nExpected outputs:\n{outputs_list}"
+    else:
+        outputs_section = ""
+
+    return (
+        f"[MANUAL INPUT REQUIRED — task {task_id}]\n"
+        f"Task: {task.description}{outputs_section}\n\n"
+        f"This task cannot be completed automatically. "
+        f"Please ask the user to provide the outputs listed above. "
+        f"Once they respond, call submit_manual_output with their answer."
+    )
+
+
+@function_tool
+async def submit_manual_output(
+    ctx: RunContextWrapper[CoworkerContext],
+    task_id: str,
+    user_output: str,
+) -> str:
+    """
+    Accept and validate the user-supplied output for a manual task.
+
+    Call this after the user has provided the outputs requested by
+    request_manual_task_output. This tool validates that the response is
+    non-empty and addresses the task's expected outputs, stores it as the
+    task result, and clears the manual-output block so execution can continue.
+
+    Args:
+        task_id:     The task ID whose output is being submitted.
+        user_output: The full text of the user's response (their supplied output).
+    """
+    context = ctx.context
+    state = context.job_state
+
+    if not state.awaiting_manual_output:
+        return "No manual output is currently expected. Nothing was changed."
+
+    if state.pending_manual_task_id and state.pending_manual_task_id != task_id:
+        return (
+            f"Mismatch: currently waiting for manual output for task "
+            f"'{state.pending_manual_task_id}', not '{task_id}'."
+        )
+
+    task = state.plan and state.plan.get_task(task_id)
+    if task is None:
+        return f"Task {task_id!r} not found in the plan."
+
+    # ── Validation ────────────────────────────────────────────────────────────
+    if not user_output.strip():
+        return (
+            "Validation failed: the supplied output is empty. "
+            "Please ask the user to provide the actual content."
+        )
+
+    missing: list[str] = []
+    for expected_item in task.expected_outputs:
+        # Lightweight keyword check — each expected output label should appear
+        # somewhere in what the user provided (case-insensitive).
+        keywords = [w for w in expected_item.lower().split() if len(w) > 3]
+        if keywords and not any(kw in user_output.lower() for kw in keywords):
+            missing.append(expected_item)
+
+    if missing:
+        missing_str = "\n".join(f"  • {m}" for m in missing)
+        return (
+            f"Validation warning: the following expected outputs may not have been "
+            f"addressed:\n{missing_str}\n\n"
+            f"Ask the user to supplement their answer, or call submit_manual_output "
+            f"again with the complete response once they do."
+        )
+
+    # ── Store ─────────────────────────────────────────────────────────────────
+    task.result = user_output
+    state.awaiting_manual_output = False
+    state.pending_manual_task_id = None
+
+    # Ingest the output into the knowledge base so later tasks can retrieve it
+    context.retriever.ingest(user_output, source=f"manual_output:{task_id}")
+
+    context.save()
+    return (
+        f"Manual output for task '{task_id}' accepted and stored.\n"
+        f"The output has also been added to the knowledge base for later retrieval.\n"
+        f"You may now call mark_task_complete to finalize the task."
+    )
