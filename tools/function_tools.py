@@ -80,6 +80,10 @@ async def create_plan(
             plan.workflow_definition.phases[0] if plan.workflow_definition.phases else None
         )
 
+    # Open a plan-approval HITL gate so /approve and /reject work via slash commands
+    context.job_state.awaiting_hitl_approval = True
+    context.job_state.pending_gate_id = "plan-approval"
+
     context.save()
 
     rag_note = (
@@ -103,6 +107,64 @@ async def create_plan(
     lines.append(
         "\nPresent this plan to the user and ask for approval before proceeding."
     )
+    return "\n".join(lines)
+
+
+@function_tool
+async def revise_plan(
+    ctx: RunContextWrapper[CoworkerContext],
+    feedback: str,
+) -> str:
+    """
+    Revise the current plan based on user feedback and re-open it for approval.
+
+    Call this immediately after reject_step returns a plan-rejection signal.
+    The Planner will incorporate the feedback into the existing plan rather than
+    generating a new one from scratch, preserving context and structure.
+
+    After this tool returns, present the revised plan to the user and wait for
+    their /approve or /reject response.
+
+    Args:
+        feedback: The user's rejection comment describing the desired changes.
+    """
+    context = ctx.context
+
+    if context.job_state.plan is None:
+        return "No plan exists to revise. Call create_plan first."
+
+    revised = await context.planner.refine_plan(context.job_state.plan, feedback)
+
+    context.job_state.plan = revised
+    context.job_state.status = JobStatus.PLANNING
+    context.job_state.workflow_phase = WorkflowPhase.AWAITING_PLAN_APPROVAL
+
+    # Update workflow definition if the revised plan changed the phases
+    if hasattr(revised, "workflow_definition"):
+        context.job_state.workflow_definition = revised.workflow_definition
+        context.job_state.current_domain_phase = (
+            revised.workflow_definition.phases[0]
+            if revised.workflow_definition.phases else None
+        )
+
+    # Re-open the plan-approval gate
+    context.job_state.awaiting_hitl_approval = True
+    context.job_state.pending_gate_id = "plan-approval"
+    context.save()
+
+    lines = [f"Plan revised with {len(revised.tasks)} tasks (feedback: {feedback!r}):\n"]
+
+    if hasattr(revised, "workflow_definition") and revised.workflow_definition:
+        phases_str = " → ".join(revised.workflow_definition.phases)
+        lines.append(f"Domain phases: {phases_str}\n")
+
+    for task in revised.tasks:
+        deps = f" (depends on: {', '.join(task.dependencies)})" if task.dependencies else ""
+        approval = " [requires approval]" if task.requires_approval else ""
+        phase_tag = f" [{task.phase}]" if task.phase else ""
+        lines.append(f"  [{task.id}]{phase_tag} {task.description}{deps}{approval}")
+
+    lines.append("\nPresent this revised plan to the user and ask for approval.")
     return "\n".join(lines)
 
 
@@ -206,9 +268,21 @@ async def approve_step(
     """
     context = ctx.context
 
+    gate_id_actual = context.job_state.pending_gate_id or ""
+
+    # Plan-approval gate: transition to EXECUTING rather than recording a task decision
+    if gate_id_actual == "plan-approval":
+        context.job_state.awaiting_hitl_approval = False
+        context.job_state.pending_gate_id = None
+        context.pending_gate = None
+        context.job_state.workflow_phase = WorkflowPhase.EXECUTING
+        context.job_state.status = JobStatus.IN_PROGRESS
+        context.save()
+        return "Plan approved. You may now begin executing the tasks."
+
     decision = HitlDecision(
-        gate_id=gate_id,
-        task_id=context.job_state.pending_gate_id or "",
+        gate_id=gate_id_actual,
+        task_id=gate_id_actual,
         approved=True,
         user_comment=comment,
     )
@@ -221,7 +295,7 @@ async def approve_step(
     context.job_state.status = JobStatus.IN_PROGRESS
     context.save()
 
-    return f"Approved. Proceeding with task execution."
+    return "Approved. Proceeding with task execution."
 
 
 @function_tool
@@ -236,19 +310,29 @@ async def reject_step(
     Call this only after the user has explicitly rejected (/reject).
     """
     context = ctx.context
-    task_id = context.job_state.pending_gate_id or ""
+    gate_id_actual = context.job_state.pending_gate_id or ""
 
-    context.job_state.record_decision(
-        task_id=task_id, decision="rejected", comment=comment
-    )
     context.job_state.awaiting_hitl_approval = False
     context.job_state.pending_gate_id = None
     context.pending_gate = None
+    context.save()
 
+    # Plan-approval rejection → instruct the Orchestrator to call revise_plan
+    if gate_id_actual == "plan-approval":
+        return (
+            f"Plan rejected. User feedback: {comment or 'no comment provided'}.\n"
+            f"Call revise_plan with the user's feedback to produce a revised plan, "
+            f"then present it to the user for approval again."
+        )
+
+    # Task-level rejection → record decision and reset
+    context.job_state.record_decision(
+        task_id=gate_id_actual, decision="rejected", comment=comment
+    )
     context.save()
     return (
-        f"Task {task_id!r} rejected. Reason: {comment or 'no comment provided'}.\n"
-        f"The task has been reset. You may modify the plan or ask the user for guidance."
+        f"Task {gate_id_actual!r} rejected. Reason: {comment or 'no comment provided'}.\n"
+        f"The task has been reset. Ask the user how they would like to proceed."
     )
 
 

@@ -30,6 +30,7 @@ from tools.function_tools import (
     reject_step,
     request_hitl_gate,
     request_manual_task_output,
+    revise_plan,
     save_artifact,
     submit_manual_output,
     write_file,
@@ -53,7 +54,12 @@ WORKFLOW
 2. PLAN: Call `create_plan` to generate a structured task plan. The plan will
    include job-specific domain phases (e.g. "Discovery → Analysis → Delivery").
    Present both the phases and the tasks clearly to the user. Ask for approval
-   before proceeding.
+   before proceeding. The user may respond with /approve to continue or /reject
+   [comment] to request changes — loop as needed:
+     a. If approved: call `approve_step` and begin execution.
+     b. If rejected: call `reject_step`, then immediately call `revise_plan`
+        with the user's comment as feedback. Present the revised plan and ask
+        for approval again. Repeat until the user approves.
 
 3. EXECUTE: For each task in the plan:
    a. Announce which task you are starting, including its domain phase.
@@ -98,6 +104,7 @@ TOOL SELECTION GUIDE
 - ingest_knowledge       → add reference material to the knowledge base
 - save_artifact          → register an important output file
 - get_job_status         → check overall progress at any time
+- revise_plan                 → revise the current plan based on user feedback; re-opens plan approval
 - advance_phase               → move to the next domain phase when all phase tasks are done
 - get_phase_status            → show current domain phase progress summary
 - request_manual_task_output  → pause and ask the user to supply outputs for a non-automatable task
@@ -130,6 +137,7 @@ class OrchestratorAgent:
             tools=[
                 # Plan management
                 create_plan,
+                revise_plan,
                 get_job_status,
                 # HITL gates
                 request_hitl_gate,
