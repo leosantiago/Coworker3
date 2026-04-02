@@ -38,6 +38,13 @@
 - [x] Write integration tests for the plan approval / rejection / refinement loop
 - [ ] Update `simulate.py` to exercise `PlanWithPhases` and the manual-output path
 
+### Testing (additional coverage — completed)
+- [x] Unit tests for `generate_job_id` (sequential, gap-filling, checkpoint/unrelated file exclusion)
+- [x] Unit tests for `SessionManager` (save/load round-trip, all fields preserved, list, checkpoint, corrupt file)
+- [x] Unit tests for `JobState` state machine (all valid transitions, all invalid transitions, `record_decision`, `_touch`)
+- [x] Unit tests for `Retriever._chunk` (empty, short, overlap, word-boundary, coverage) and `ingest`/`retrieve`
+- [x] Unit tests for `get_job_status`, `mark_task_complete` happy path, `advance_phase`
+
 ### Features
 - [ ] `--load-kb` directory support: ingest all supported files from a folder in one command
 - [ ] Additional ingestion formats: `.csv`, `.html`, `.xlsx` (via `openpyxl`)
