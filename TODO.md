@@ -31,11 +31,11 @@
 ## TODO
 
 ### Testing
-- [ ] Write unit tests for `WorkflowDefinition` validators (duplicate phases, empty names)
-- [ ] Write unit tests for `advance_domain_phase()` edge cases (no definition, last phase, rollback)
-- [ ] Write unit tests for `submit_manual_output` validation logic (empty output, missing keywords)
-- [ ] Write unit tests for `document_reader` (txt, pdf, docx, unsupported format, missing file)
-- [ ] Write integration tests for the full plan → execute → phase-advance flow using the dry-run simulator
+- [x] Write unit tests for `WorkflowDefinition` validators (duplicate phases, empty names)
+- [x] Write unit tests for `advance_domain_phase()` edge cases (no definition, last phase, rollback)
+- [x] Write unit tests for `submit_manual_output` validation logic (empty output, missing keywords)
+- [x] Write unit tests for `document_reader` (txt, pdf, docx, unsupported format, missing file)
+- [x] Write integration tests for the plan approval / rejection / refinement loop
 - [ ] Update `simulate.py` to exercise `PlanWithPhases` and the manual-output path
 
 ### Features
@@ -45,7 +45,7 @@
 - [ ] `/phase` CLI slash command: display domain phase summary directly (currently only via `/status` or asking the Orchestrator)
 - [ ] Implement the stub `call_api` tool in `tool_registry.py` (HTTP requests to external APIs)
 - [ ] Implement the stub `run_simulation` tool in `tool_registry.py`
-- [ ] Plan refinement loop: when the user rejects a plan (`/reject`), offer to revise it via `planner.refine_plan()` before re-presenting
+- [x] Plan refinement loop: when the user rejects a plan (`/reject`), offer to revise it via `planner.refine_plan()` before re-presenting
 - [ ] Job completion report: auto-generate a Markdown summary document at the end of a job listing phases traversed, tasks completed, decisions made, and artifacts produced
 
 ### Quality / robustness
