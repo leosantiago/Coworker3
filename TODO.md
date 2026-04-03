@@ -36,7 +36,7 @@
 - [x] Write unit tests for `submit_manual_output` validation logic (empty output, missing keywords)
 - [x] Write unit tests for `document_reader` (txt, pdf, docx, unsupported format, missing file)
 - [x] Write integration tests for the plan approval / rejection / refinement loop
-- [ ] Update `simulate.py` to exercise `PlanWithPhases` and the manual-output path
+- [x] Update `simulate.py` to exercise `PlanWithPhases` and the manual-output path
 
 ### Testing (additional coverage — completed)
 - [x] Unit tests for `generate_job_id` (sequential, gap-filling, checkpoint/unrelated file exclusion)

@@ -116,7 +116,7 @@ async def test_get_job_status_shows_phase_tag_per_task():
 async def test_mark_task_complete_sets_status_to_completed():
     from tools.function_tools import mark_task_complete
 
-    state = _state_with_plan(_task("task-1"))
+    state = _state_with_plan(_task("task-1", requires_approval=False))
     ctx = make_run_context(state)
     await call_tool(mark_task_complete, ctx, task_id="task-1",
                     result_summary="All done.")
@@ -127,7 +127,7 @@ async def test_mark_task_complete_sets_status_to_completed():
 async def test_mark_task_complete_stores_result():
     from tools.function_tools import mark_task_complete
 
-    state = _state_with_plan(_task("task-1"))
+    state = _state_with_plan(_task("task-1", requires_approval=False))
     ctx = make_run_context(state)
     await call_tool(mark_task_complete, ctx, task_id="task-1",
                     result_summary="Output was produced.")
@@ -138,12 +138,63 @@ async def test_mark_task_complete_stores_result():
 async def test_mark_task_complete_appends_to_completed_steps():
     from tools.function_tools import mark_task_complete
 
-    state = _state_with_plan(_task("task-1"))
+    state = _state_with_plan(_task("task-1", requires_approval=False))
     ctx = make_run_context(state)
     await call_tool(mark_task_complete, ctx, task_id="task-1",
                     result_summary="Done.")
 
     assert "task-1" in state.completed_steps
+
+
+async def test_mark_task_complete_requires_approval_opens_review_gate():
+    from tools.function_tools import mark_task_complete
+
+    state = _state_with_plan(_task("task-1", requires_approval=True))
+    state.workflow_phase = SystemPhase.EXECUTING
+    ctx = make_run_context(state)
+    result = await call_tool(mark_task_complete, ctx, task_id="task-1",
+                             result_summary="Output ready.")
+
+    assert state.awaiting_hitl_approval is True
+    assert state.pending_gate_id == "task-1"
+    assert "REVIEW REQUIRED" in result
+    assert state.plan.tasks[0].status == TaskStatus.IN_PROGRESS
+
+
+async def test_approve_step_finalizes_task():
+    from tools.function_tools import approve_step
+    from models.plan import Plan
+
+    state = _state_with_plan(_task("task-1", requires_approval=True))
+    state.awaiting_hitl_approval = True
+    state.pending_gate_id = "task-1"
+    state.workflow_phase = SystemPhase.AWAITING_TASK_APPROVAL
+    state.plan.tasks[0].result = "Some result"
+    ctx = make_run_context(state)
+
+    await call_tool(approve_step, ctx, gate_id="task-1")
+
+    assert state.plan.tasks[0].status == TaskStatus.COMPLETED
+    assert "task-1" in state.completed_steps
+    assert state.awaiting_hitl_approval is False
+
+
+async def test_reject_step_resets_task_to_pending():
+    from tools.function_tools import reject_step
+
+    state = _state_with_plan(_task("task-1", requires_approval=True))
+    state.awaiting_hitl_approval = True
+    state.pending_gate_id = "task-1"
+    state.workflow_phase = SystemPhase.AWAITING_TASK_APPROVAL
+    state.plan.tasks[0].result = "Some result"
+    ctx = make_run_context(state)
+
+    await call_tool(reject_step, ctx, gate_id="task-1", comment="needs rework")
+
+    assert state.plan.tasks[0].status == TaskStatus.PENDING
+    assert state.plan.tasks[0].result is None
+    assert state.awaiting_hitl_approval is False
+    assert state.user_decisions[0]["decision"] == "rejected"
 
 
 async def test_mark_task_complete_all_tasks_sets_job_completed():

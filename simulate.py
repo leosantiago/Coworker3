@@ -9,6 +9,14 @@ Usage:
     python simulate.py --dry-run
     python simulate.py --dry-run --job "Analyse a CSV dataset and produce a report"
     python simulate.py                    # real API mode
+
+Dry-run exercises:
+  - PlanWithPhases: WorkflowDefinition with three domain phases
+  - Plan-approval HITL gate (separate from task-level gates)
+  - Manual task output path (task with no tool, requires user to supply outputs)
+  - Domain phase advancement between phase groups
+  - Per-task HITL gates for code/file/doc operations
+  - Rollback demonstration
 """
 
 from __future__ import annotations
@@ -54,21 +62,35 @@ def user_says(message: str) -> None:
 
 
 def show_plan(plan) -> None:
+    has_phases = any(getattr(t, "phase", None) for t in plan.tasks)
     table = Table(show_lines=True, title="Generated Plan")
     table.add_column("ID", style="cyan", no_wrap=True)
     table.add_column("Description")
+    if has_phases:
+        table.add_column("Phase", style="magenta")
     table.add_column("Tools")
     table.add_column("Approval", justify="center")
     table.add_column("Depends on")
     for task in plan.tasks:
-        table.add_row(
+        row = [
             task.id,
             task.description,
+        ]
+        if has_phases:
+            row.append(getattr(task, "phase", None) or "-")
+        row += [
             ", ".join(task.recommended_tools) or "-",
             "[Y]" if task.requires_approval else "-",
             ", ".join(task.dependencies) or "-",
-        )
+        ]
+        table.add_row(*row)
     console.print(table)
+
+    # Show workflow definition if present
+    wd = getattr(plan, "workflow_definition", None)
+    if wd:
+        console.print(f"  [dim]Domain phases: {' -> '.join(wd.phases)}[/dim]")
+        console.print()
 
 
 def show_tool_output(tool_name: str, code: str, output: str) -> None:
@@ -87,23 +109,38 @@ def show_job_state(state) -> None:
     table.add_column("Value")
     table.add_row("Job ID", state.job_id)
     table.add_row("Status", state.status.value)
-    table.add_row("Phase", state.workflow_phase.value)
+    table.add_row("System Phase", state.workflow_phase.value)
     table.add_row("Progress", f"{done}/{total} tasks complete")
+    if state.workflow_definition and state.current_domain_phase:
+        table.add_row("Domain Phase", state.current_domain_phase)
     table.add_row("Artifacts", str(len(state.artifacts)))
     table.add_row("HITL decisions", str(len(state.user_decisions)))
     console.print(table)
 
+    # Domain phase summary
+    if state.workflow_definition:
+        console.print()
+        console.print(f"  [dim]{state.domain_phase_summary()}[/dim]")
+        console.print()
+
     if state.plan:
         console.print()
+        has_phases = any(getattr(t, "phase", None) for t in state.plan.tasks)
         t2 = Table(title="Task Summary", show_lines=False)
         t2.add_column("ID", style="cyan", no_wrap=True)
         t2.add_column("Description")
+        if has_phases:
+            t2.add_column("Phase", style="magenta")
         t2.add_column("Status", justify="center")
         markers = {"completed": "[green]done[/green]", "skipped": "[dim]skip[/dim]",
                    "failed": "[red]FAIL[/red]", "pending": "[yellow]wait[/yellow]",
                    "in_progress": "[blue]...[/blue]"}
         for task in state.plan.tasks:
-            t2.add_row(task.id, task.description, markers.get(task.status.value, task.status.value))
+            row = [task.id, task.description]
+            if has_phases:
+                row.append(getattr(task, "phase", None) or "-")
+            row.append(markers.get(task.status.value, task.status.value))
+            t2.add_row(*row)
         console.print(t2)
 
     if state.artifacts:
@@ -181,50 +218,68 @@ def _build_dry_context(job_state):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# DRY-RUN: scripted plan
+# DRY-RUN: scripted plan (PlanWithPhases)
 # ─────────────────────────────────────────────────────────────────────────────
 
 
 def _make_scripted_plan():
-    from models.plan import Plan, Task
-    return Plan(tasks=[
-        Task(
-            id="task-1",
-            description="Implement Fibonacci module (recursive + memoised)",
-            required_inputs=["job description"],
-            expected_outputs=["fibonacci.py in workspace"],
-            recommended_tools=["code_executor", "file_manager"],
-            dependencies=[],
-            requires_approval=True,
-        ),
-        Task(
-            id="task-2",
-            description="Run correctness tests on both implementations",
-            required_inputs=["fibonacci.py"],
-            expected_outputs=["test results"],
-            recommended_tools=["code_executor"],
-            dependencies=["task-1"],
-            requires_approval=True,
-        ),
-        Task(
-            id="task-3",
-            description="Generate Markdown documentation report",
-            required_inputs=["fibonacci.py", "test results"],
-            expected_outputs=["fibonacci_docs.md in output/"],
-            recommended_tools=["document_generator"],
-            dependencies=["task-1", "task-2"],
-            requires_approval=True,
-        ),
-        Task(
-            id="task-4",
-            description="Save project summary artifact",
-            required_inputs=["all prior outputs"],
-            expected_outputs=["project_summary.md in output/"],
-            recommended_tools=["document_generator"],
-            dependencies=["task-3"],
-            requires_approval=False,
-        ),
-    ])
+    from models.plan import Task, WorkflowDefinition, PlanWithPhases
+    wd = WorkflowDefinition(phases=["Planning", "Implementation", "Documentation"])
+    return PlanWithPhases(
+        workflow_definition=wd,
+        tasks=[
+            Task(
+                id="task-1",
+                description="Define project requirements and architecture",
+                phase="Planning",
+                required_inputs=["job description"],
+                expected_outputs=["requirements specification"],
+                recommended_tools=[],          # no tool — manual output required
+                dependencies=[],
+                requires_approval=False,
+            ),
+            Task(
+                id="task-2",
+                description="Implement Fibonacci module (recursive + memoised)",
+                phase="Implementation",
+                required_inputs=["requirements specification"],
+                expected_outputs=["fibonacci.py in workspace"],
+                recommended_tools=["code_executor", "file_manager"],
+                dependencies=["task-1"],
+                requires_approval=True,
+            ),
+            Task(
+                id="task-3",
+                description="Run correctness tests on both implementations",
+                phase="Implementation",
+                required_inputs=["fibonacci.py"],
+                expected_outputs=["test results"],
+                recommended_tools=["code_executor"],
+                dependencies=["task-2"],
+                requires_approval=True,
+            ),
+            Task(
+                id="task-4",
+                description="Generate Markdown documentation report",
+                phase="Documentation",
+                required_inputs=["fibonacci.py", "test results"],
+                expected_outputs=["fibonacci_docs.md in output/"],
+                recommended_tools=["document_generator"],
+                dependencies=["task-2", "task-3"],
+                requires_approval=True,
+            ),
+            Task(
+                id="task-5",
+                description="Save project summary artifact",
+                phase="Documentation",
+                required_inputs=["all prior outputs"],
+                expected_outputs=["project_summary.md in output/"],
+                recommended_tools=["document_generator"],
+                dependencies=["task-4"],
+                requires_approval=False,
+            ),
+        ],
+    )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -321,28 +376,50 @@ print(fibonacci_memoised(40))    # 102334155
 All 9 test cases passed covering: n = 0, 1, 2, 3, 5, 8, 10, 15, 20.
 """
 
+# Simulated user-supplied requirements document (manual output for task-1)
+_MANUAL_REQUIREMENTS = """\
+## Project Requirements Specification — Fibonacci Module
+
+### Scope
+Implement a Python module providing two Fibonacci implementations:
+1. Naive recursive (educational, no optimisation)
+2. Memoised with `lru_cache` (production-quality, O(n))
+
+### Acceptance Criteria
+- Both functions return correct values for n = 0..20
+- Module is importable without side effects (except a startup print)
+- A test suite covers at least 9 values with explicit PASS/FAIL output
+
+### Architecture
+- Single file: `fibonacci.py` in the workspace directory
+- No external dependencies beyond the Python standard library
+- Documentation generated as `fibonacci_docs.md` in the output directory
+"""
+
 
 async def run_dry_simulation(job_description: str) -> None:
     """
     Drive the full job workflow without any API calls.
 
-    - The Planner returns a pre-scripted plan.
-    - The Orchestrator responses are scripted text.
-    - code_executor, file_manager, and document_generator run for real.
-    - HITL gates are shown explicitly, then auto-approved.
-    - A rollback demonstration is included.
+    Exercises:
+    - PlanWithPhases + WorkflowDefinition (3 domain phases)
+    - Plan-approval HITL gate (separate from task gates)
+    - Manual task output path (task-1 has no tool)
+    - Domain phase advancement between phase groups
+    - Per-task HITL gates for code/file/doc operations
+    - Rollback demonstration
     """
     sys.path.insert(0, ".")
     from main import create_new_job
-    from models.job import JobStatus, WorkflowPhase
+    from models.job import JobStatus, SystemPhase
     from models.plan import TaskStatus
     from models.hitl import HitlGate
 
     console.print(
         Panel(
             "[bold]Coworker3 — Workflow Simulation[/bold]  [dim](DRY RUN)[/dim]\n"
-            "[dim]No API calls. Scripted plan + scripted LLM responses.\n"
-            "Code executor, file manager, and document generator run for real.[/dim]",
+            "[dim]No API calls. Scripted PlanWithPhases + scripted LLM responses.\n"
+            "Exercises: domain phases · plan-approval gate · manual output path · real tools.[/dim]",
             expand=False,
         )
     )
@@ -359,119 +436,177 @@ async def run_dry_simulation(job_description: str) -> None:
     agent_says("System", f"Session created: `{job_state.job_id}`")
 
     # ── Stage 2: Planner Agent ───────────────────────────────────────────────
-    section("2 · Plan Generation  [Planner Agent]")
+    section("2 · Plan Generation  [Planner Agent — PlanWithPhases]")
     agent_says("Planner",
-        "I've decomposed your job into 4 tasks. Here is the structured plan:"
+        "I've decomposed your job into **5 tasks** across **3 domain phases**:\n\n"
+        "- **Planning** — gather requirements (manual, no automated tool)\n"
+        "- **Implementation** — write and test the Fibonacci module\n"
+        "- **Documentation** — generate docs and project summary\n\n"
+        "Here is the structured plan:"
     )
 
     plan = _make_scripted_plan()
     ctx.job_state.plan = plan
-    ctx.job_state.transition_to(WorkflowPhase.PLANNING)
-    ctx.job_state.transition_to(WorkflowPhase.AWAITING_PLAN_APPROVAL)
+    ctx.job_state.workflow_definition = plan.workflow_definition
+    ctx.job_state.current_domain_phase = plan.workflow_definition.phases[0]
+    ctx.job_state.transition_to(SystemPhase.PLANNING)
+    ctx.job_state.transition_to(SystemPhase.AWAITING_PLAN_APPROVAL)
+    # Open plan-approval gate (distinct from per-task gates)
+    ctx.job_state.awaiting_hitl_approval = True
+    ctx.job_state.pending_gate_id = "plan-approval"
     ctx.save()
 
     show_plan(plan)
 
     agent_says("Orchestrator",
-        "The Planner has generated a 4-task plan. "
-        "Each task that writes code or files requires your approval before execution. "
-        "Task 4 (save summary) is marked as safe and will run without a gate.\n\n"
+        "The Planner produced a 5-task plan organised into 3 domain phases. "
+        "**task-1** (Planning phase) has no automated tool — the system will pause "
+        "and ask you to supply the requirements document before proceeding.\n\n"
         "**Do you approve this plan?**"
     )
 
     # ── Stage 3: Plan approval ────────────────────────────────────────────────
     section("3 · Plan Approval  [simulated user]")
-    user_says("/approve  — Looks good, proceed!")
-
-    ctx.job_state.transition_to(WorkflowPhase.EXECUTING)
-    ctx.job_state.status = JobStatus.IN_PROGRESS
-    ctx.save()
-
-    agent_says("Orchestrator",
-        "Plan approved. Starting execution. I will request your approval before "
-        "each significant step."
-    )
-
-    # ── Stage 4: Execute tasks ─────────────────────────────────────────────────
-    section("4 · Task Execution  [Orchestrator + Tools]")
-
-    # ----- task-1 -----
-    task1 = plan.get_task("task-1")
-    task1.status = TaskStatus.IN_PROGRESS
-
-    console.print("[bold blue]Orchestrator:[/bold blue]")
-    console.print(Markdown(
-        "**Starting task-1**: Implement the Fibonacci module.\n\n"
-        "I am about to write and execute Python code that defines both a "
-        "recursive and a memoised Fibonacci function."
-    ))
-    console.print()
-
-    # HITL gate
-    gate1 = HitlGate(task_id="task-1",
-                     task_description=task1.description,
-                     proposed_action="Execute Python code to implement fibonacci.py")
-    ctx.pending_gate = gate1
-    ctx.job_state.awaiting_hitl_approval = True
-    ctx.job_state.pending_gate_id = gate1.gate_id
-    ctx.save()
 
     console.print(Panel(
-        f"[bold yellow]APPROVAL REQUIRED[/bold yellow]  (gate {gate1.gate_id})\n"
-        f"Task:   {gate1.task_description}\n"
-        f"Action: {gate1.proposed_action}\n\n"
-        f"  /approve  — proceed\n"
-        f"  /reject [comment]  — cancel",
+        "[bold yellow]PLAN APPROVAL REQUIRED[/bold yellow]  (gate: plan-approval)\n\n"
+        "Review the plan above then:\n"
+        "  /approve          — accept the plan and start execution\n"
+        "  /reject [comment] — send back for revision",
         border_style="yellow",
     ))
     console.print()
 
-    # Auto-approve
-    console.print("[dim][SIMULATION] User types: /approve[/dim]")
-    user_says("/approve")
+    user_says("/approve  — Phases look sensible, proceed!")
+
     ctx.job_state.awaiting_hitl_approval = False
     ctx.job_state.pending_gate_id = None
-    ctx.pending_gate = None
-    ctx.job_state.record_decision("task-1", "approved", "auto-approved in dry-run")
-    ctx.save()
-
-    agent_says("Orchestrator", "Approved. Running code now...")
-
-    # Real tool execution
-    result1a = ctx.code_executor.run(_FIBONACCI_IMPL_CODE)
-    show_tool_output("code_executor", _FIBONACCI_IMPL_CODE, result1a.output)
-
-    result1b = ctx.file_manager.write("fibonacci.py", _FIBONACCI_IMPL_CODE)
-    console.print(f"  [dim]>> Tool: file_manager.write  →  {result1b.output}[/dim]\n")
-
-    ctx.job_state.artifacts["fibonacci.py"] = f"{ctx.config.workspace_dir}/fibonacci.py"
-    task1.status = TaskStatus.COMPLETED
-    task1.result = "Fibonacci module implemented and saved to workspace/fibonacci.py"
-    ctx.job_state.completed_steps.append("task-1")
+    ctx.job_state.transition_to(SystemPhase.EXECUTING)
+    ctx.job_state.status = JobStatus.IN_PROGRESS
     ctx.save()
 
     agent_says("Orchestrator",
-        "task-1 complete. `fibonacci.py` saved to workspace with both implementations.\n"
-        "Output confirms first 12 values are correct."
+        "Plan approved. Starting execution at the **Planning** phase.\n\n"
+        "I will request your approval before each significant automated step, "
+        "and pause for manual input where no tool is available."
     )
+
+    # ── Stage 4: Planning phase ───────────────────────────────────────────────
+    section("4 · Phase 1 — Planning")
+
+    console.print(f"  [dim]Current domain phase: "
+                  f"{ctx.job_state.current_domain_phase}[/dim]\n")
+
+    # ----- task-1 (manual output) -----
+    task1 = plan.get_task("task-1")
+    task1.status = TaskStatus.IN_PROGRESS
+
+    agent_says("Orchestrator",
+        "**Starting task-1**: Define project requirements and architecture.\n\n"
+        "This task has no automated tool — there is no way to generate requirements "
+        "without your input. I will pause execution and ask you to supply the output."
+    )
+
+    # Simulate request_manual_task_output
+    ctx.job_state.awaiting_manual_output = True
+    ctx.job_state.pending_manual_task_id = "task-1"
+    ctx.save()
+
+    console.print(Panel(
+        "[bold yellow]MANUAL INPUT REQUIRED[/bold yellow]  (task-1)\n\n"
+        "The Orchestrator cannot automate this task.\n"
+        "Please provide the output for:\n\n"
+        "  **Define project requirements and architecture**\n\n"
+        "Expected outputs:\n"
+        "  • requirements specification\n\n"
+        "Type your response at the prompt, or paste a document.",
+        border_style="yellow",
+    ))
+    console.print()
+
+    console.print("[dim][SIMULATION] User pastes a requirements document...[/dim]")
+    user_says("(pastes requirements document — see below)")
+    console.print(Panel(
+        _MANUAL_REQUIREMENTS.strip(),
+        title="[dim]User-supplied requirements[/dim]",
+        border_style="dim",
+    ))
+    console.print()
+
+    # Simulate submit_manual_output: validate and store
+    user_output = _MANUAL_REQUIREMENTS
+    validation_words = ["requirements", "specification"]
+    missing = [w for w in validation_words if w.lower() not in user_output.lower()]
+    if missing:
+        agent_says("Orchestrator",
+            f"Warning: expected keywords not found: {missing}. "
+            "Please supplement your response."
+        )
+    else:
+        # Store result and clear manual-output block
+        task1.result = user_output.strip()
+        ctx.job_state.awaiting_manual_output = False
+        ctx.job_state.pending_manual_task_id = None
+        # Ingest into knowledge base
+        ctx.retriever.ingest(user_output, source="task-1-manual-output")
+        task1.status = TaskStatus.COMPLETED
+        ctx.job_state.completed_steps.append("task-1")
+        ctx.save()
+
+        agent_says("Orchestrator",
+            "Manual output received and validated. "
+            "Requirements ingested into the knowledge base.\n\n"
+            "task-1 complete. Advancing to the **Implementation** phase."
+        )
+
+    # Advance domain phase: Planning -> Implementation
+    next_phase = ctx.job_state.advance_domain_phase()
+    ctx.save()
+
+    console.print(f"  [magenta]Domain phase: Planning -> {next_phase}[/magenta]\n")
+    console.print(f"  [dim]{ctx.job_state.domain_phase_summary()}[/dim]\n")
+
+    # ── Stage 5: Implementation phase ────────────────────────────────────────
+    section("5 · Phase 2 — Implementation")
 
     # ----- task-2 -----
     task2 = plan.get_task("task-2")
     task2.status = TaskStatus.IN_PROGRESS
 
-    # HITL gate
+    agent_says("Orchestrator",
+        "**Starting task-2**: Implement the Fibonacci module.\n\n"
+        "Writing and executing Python code for both implementations..."
+    )
+
+    result2a = ctx.code_executor.run(_FIBONACCI_IMPL_CODE)
+    show_tool_output("code_executor", _FIBONACCI_IMPL_CODE, result2a.output)
+
+    result2b = ctx.file_manager.write("fibonacci.py", _FIBONACCI_IMPL_CODE)
+    console.print(f"  [dim]>> Tool: file_manager.write  ->  {result2b.output}[/dim]\n")
+
+    ctx.job_state.artifacts["fibonacci.py"] = f"{ctx.config.workspace_dir}/fibonacci.py"
+    task2.result = "Fibonacci module implemented and saved to workspace/fibonacci.py"
+
+    # Post-execution review gate
     gate2 = HitlGate(task_id="task-2",
                      task_description=task2.description,
-                     proposed_action="Run 9 correctness test cases against both implementations")
+                     proposed_action="Review output of: Implement Fibonacci module")
     ctx.pending_gate = gate2
     ctx.job_state.awaiting_hitl_approval = True
-    ctx.job_state.pending_gate_id = gate2.gate_id
+    ctx.job_state.pending_gate_id = "task-2"
+    ctx.job_state.transition_to(SystemPhase.AWAITING_TASK_APPROVAL)
     ctx.save()
 
+    agent_says("Orchestrator",
+        "task-2 output shown above. `fibonacci.py` saved to workspace. "
+        "Output confirms first 12 values are correct.\n\n"
+        "**Does the output meet your expectations?**"
+    )
     console.print(Panel(
-        f"[bold yellow]APPROVAL REQUIRED[/bold yellow]  (gate {gate2.gate_id})\n"
-        f"Task:   {gate2.task_description}\n"
-        f"Action: {gate2.proposed_action}",
+        f"[bold yellow]REVIEW REQUIRED[/bold yellow]  (task-2)\n"
+        f"Task:   {task2.description}\n\n"
+        f"  /approve           — accept this output and continue\n"
+        f"  /reject [comment]  — reject and describe what needs to change",
         border_style="yellow",
     ))
     console.print()
@@ -481,40 +616,44 @@ async def run_dry_simulation(job_description: str) -> None:
     ctx.job_state.awaiting_hitl_approval = False
     ctx.job_state.pending_gate_id = None
     ctx.pending_gate = None
+    ctx.job_state.transition_to(SystemPhase.EXECUTING)
     ctx.job_state.record_decision("task-2", "approved", "auto-approved in dry-run")
-    ctx.save()
-
-    agent_says("Orchestrator", "Approved. Running tests...")
-
-    result2 = ctx.code_executor.run(_TEST_CODE)
-    show_tool_output("code_executor", _TEST_CODE, result2.output)
-
     task2.status = TaskStatus.COMPLETED
-    task2.result = result2.output.strip().splitlines()[-1] if result2.output else "Tests complete"
     ctx.job_state.completed_steps.append("task-2")
     ctx.save()
 
-    agent_says("Orchestrator",
-        "task-2 complete. All 9 test cases passed for both `fibonacci_recursive` "
-        "and `fibonacci_memoised`."
-    )
+    agent_says("Orchestrator", "task-2 approved and complete.")
 
     # ----- task-3 -----
     task3 = plan.get_task("task-3")
     task3.status = TaskStatus.IN_PROGRESS
 
+    agent_says("Orchestrator", "**Starting task-3**: Running correctness tests...")
+
+    result3 = ctx.code_executor.run(_TEST_CODE)
+    show_tool_output("code_executor", _TEST_CODE, result3.output)
+
+    task3.result = result3.output.strip().splitlines()[-1] if result3.output else "Tests complete"
+
+    # Post-execution review gate
     gate3 = HitlGate(task_id="task-3",
                      task_description=task3.description,
-                     proposed_action="Generate fibonacci_docs.md in output/")
+                     proposed_action="Review test results")
     ctx.pending_gate = gate3
     ctx.job_state.awaiting_hitl_approval = True
-    ctx.job_state.pending_gate_id = gate3.gate_id
+    ctx.job_state.pending_gate_id = "task-3"
+    ctx.job_state.transition_to(SystemPhase.AWAITING_TASK_APPROVAL)
     ctx.save()
 
+    agent_says("Orchestrator",
+        "task-3 output shown above. All 9 test cases passed for both implementations.\n\n"
+        "**Does the test output look correct?**"
+    )
     console.print(Panel(
-        f"[bold yellow]APPROVAL REQUIRED[/bold yellow]  (gate {gate3.gate_id})\n"
-        f"Task:   {gate3.task_description}\n"
-        f"Action: {gate3.proposed_action}",
+        f"[bold yellow]REVIEW REQUIRED[/bold yellow]  (task-3)\n"
+        f"Task:   {task3.description}\n\n"
+        f"  /approve           — accept and continue\n"
+        f"  /reject [comment]  — reject and describe what needs to change",
         border_style="yellow",
     ))
     console.print()
@@ -524,103 +663,170 @@ async def run_dry_simulation(job_description: str) -> None:
     ctx.job_state.awaiting_hitl_approval = False
     ctx.job_state.pending_gate_id = None
     ctx.pending_gate = None
+    ctx.job_state.transition_to(SystemPhase.EXECUTING)
     ctx.job_state.record_decision("task-3", "approved", "auto-approved in dry-run")
+    task3.status = TaskStatus.COMPLETED
+    ctx.job_state.completed_steps.append("task-3")
     ctx.save()
 
-    agent_says("Orchestrator", "Approved. Generating documentation...")
+    agent_says("Orchestrator",
+        "task-3 approved and complete. Advancing to the **Documentation** phase."
+    )
 
-    result3 = ctx.doc_generator.generate(
+    # Advance domain phase: Implementation -> Documentation
+    next_phase = ctx.job_state.advance_domain_phase()
+    ctx.save()
+
+    console.print(f"  [magenta]Domain phase: Implementation -> {next_phase}[/magenta]\n")
+    console.print(f"  [dim]{ctx.job_state.domain_phase_summary()}[/dim]\n")
+
+    # ── Stage 6: Documentation phase ─────────────────────────────────────────
+    section("6 · Phase 3 — Documentation")
+
+    # ----- task-4 -----
+    task4 = plan.get_task("task-4")
+    task4.status = TaskStatus.IN_PROGRESS
+
+    agent_says("Orchestrator", "**Starting task-4**: Generating documentation...")
+
+    result4 = ctx.doc_generator.generate(
         title="Fibonacci Module — Documentation",
         content=_DOC_CONTENT,
         filename="fibonacci_docs.md",
         metadata={"job_id": ctx.job_state.job_id, "status": "generated in dry-run"},
     )
     console.print(f"  [dim]>> Tool: document_generator[/dim]")
-    console.print(Panel(result3.output[:400], title="[dim]output[/dim]", border_style="dim"))
+    console.print(Panel(result4.output[:400], title="[dim]output[/dim]", border_style="dim"))
     console.print()
 
     ctx.job_state.artifacts["fibonacci_docs.md"] = f"{ctx.config.output_dir}/fibonacci_docs.md"
-    task3.status = TaskStatus.COMPLETED
-    task3.result = "Documentation saved to output/fibonacci_docs.md"
-    ctx.job_state.completed_steps.append("task-3")
+    task4.result = "Documentation saved to output/fibonacci_docs.md"
+
+    # Post-execution review gate
+    gate4 = HitlGate(task_id="task-4",
+                     task_description=task4.description,
+                     proposed_action="Review generated documentation")
+    ctx.pending_gate = gate4
+    ctx.job_state.awaiting_hitl_approval = True
+    ctx.job_state.pending_gate_id = "task-4"
+    ctx.job_state.transition_to(SystemPhase.AWAITING_TASK_APPROVAL)
     ctx.save()
 
-    agent_says("Orchestrator", "task-3 complete. Documentation saved to `output/fibonacci_docs.md`.")
+    agent_says("Orchestrator",
+        "Documentation generated and saved to `output/fibonacci_docs.md`.\n\n"
+        "**Does the documentation look correct?**"
+    )
+    console.print(Panel(
+        f"[bold yellow]REVIEW REQUIRED[/bold yellow]  (task-4)\n"
+        f"Task:   {task4.description}\n\n"
+        f"  /approve           — accept and continue\n"
+        f"  /reject [comment]  — reject and describe what needs to change",
+        border_style="yellow",
+    ))
+    console.print()
 
-    # ----- task-4 (no approval needed) -----
-    task4 = plan.get_task("task-4")
-    task4.status = TaskStatus.IN_PROGRESS
+    console.print("[dim][SIMULATION] User types: /approve[/dim]")
+    user_says("/approve")
+    ctx.job_state.awaiting_hitl_approval = False
+    ctx.job_state.pending_gate_id = None
+    ctx.pending_gate = None
+    ctx.job_state.transition_to(SystemPhase.EXECUTING)
+    ctx.job_state.record_decision("task-4", "approved", "auto-approved in dry-run")
+    task4.status = TaskStatus.COMPLETED
+    ctx.job_state.completed_steps.append("task-4")
+    ctx.save()
+
+    agent_says("Orchestrator", "task-4 approved and complete. Documentation saved to `output/fibonacci_docs.md`.")
+
+    # ----- task-5 (no approval needed) -----
+    task5 = plan.get_task("task-5")
+    task5.status = TaskStatus.IN_PROGRESS
 
     agent_says("Orchestrator",
-        "**Starting task-4**: Save project summary. "
+        "**Starting task-5**: Save project summary. "
         "This task is marked safe — no approval gate required."
     )
 
     summary_content = (
         f"## Job\n\n{job_description}\n\n"
         f"## Session\n\n`{ctx.job_state.job_id}`\n\n"
-        f"## Tasks Completed\n\n"
-        + "\n".join(f"- **{t.id}**: {t.description} — {t.result}" for t in plan.tasks[:3])
+        f"## Domain Phases Traversed\n\n"
+        + "\n".join(f"- {p}" for p in plan.workflow_definition.phases)
+        + "\n\n## Tasks Completed\n\n"
+        + "\n".join(
+            f"- **{t.id}** [{t.phase}]: {t.description} — {t.result}"
+            for t in plan.tasks[:4]
+        )
         + "\n\n## Artifacts\n\n"
         + "\n".join(f"- `{name}`: {path}" for name, path in ctx.job_state.artifacts.items())
     )
 
-    result4 = ctx.doc_generator.generate(
+    result5 = ctx.doc_generator.generate(
         title="Project Summary",
         content=summary_content,
         filename="project_summary.md",
     )
     ctx.job_state.artifacts["project_summary.md"] = f"{ctx.config.output_dir}/project_summary.md"
-    task4.status = TaskStatus.COMPLETED
-    task4.result = "Project summary saved to output/project_summary.md"
-    ctx.job_state.completed_steps.append("task-4")
+    task5.status = TaskStatus.COMPLETED
+    task5.result = "Project summary saved to output/project_summary.md"
+    ctx.job_state.completed_steps.append("task-5")
     ctx.job_state.status = JobStatus.COMPLETED
-    ctx.job_state.transition_to(WorkflowPhase.COMPLETED)
+    ctx.job_state.transition_to(SystemPhase.COMPLETED)
     ctx.save()
 
-    agent_says("Orchestrator", "task-4 complete. Project summary saved.")
+    agent_says("Orchestrator", "task-5 complete. Project summary saved.")
 
-    # ── Stage 5: Completion ───────────────────────────────────────────────────
-    section("5 · Job Complete")
+    # ── Stage 7: Completion ───────────────────────────────────────────────────
+    section("7 · Job Complete")
     agent_says("Orchestrator",
-        "All 4 tasks completed successfully. Here is what was accomplished:\n\n"
-        "1. **fibonacci.py** — Python module with recursive and memoised implementations\n"
-        "2. **Tests** — 9 test cases, all passed for both functions\n"
-        "3. **fibonacci_docs.md** — Full Markdown documentation with usage examples\n"
-        "4. **project_summary.md** — Project summary with session and artifact index\n\n"
+        "All 5 tasks completed across 3 domain phases. Here is what was accomplished:\n\n"
+        "**Planning phase**\n"
+        "1. **requirements specification** — manually provided and ingested into knowledge base\n\n"
+        "**Implementation phase**\n"
+        "2. **fibonacci.py** — Python module with recursive and memoised implementations\n"
+        "3. **Tests** — 9 test cases, all passed for both functions\n\n"
+        "**Documentation phase**\n"
+        "4. **fibonacci_docs.md** — Full Markdown documentation with usage examples\n"
+        "5. **project_summary.md** — Project summary with session and artifact index\n\n"
         "The session is persisted and can be resumed at any time:\n"
         f"`python main.py --load {ctx.job_state.job_id}`"
     )
 
-    # ── Stage 6: Rollback demo ────────────────────────────────────────────────
-    section("6 · Rollback Demo  [state reversion]")
+    # ── Stage 8: Rollback demo ────────────────────────────────────────────────
+    section("8 · Rollback Demo  [state reversion]")
     agent_says("System",
-        "Demonstrating workflow reversion: rolling back to task-2 "
-        "(re-run tests with different parameters)."
+        "Demonstrating workflow reversion: rolling back to task-3 "
+        "(re-run tests with different parameters).\n\n"
+        "Note: rollback also resets the domain phase to the rolled-back task's phase."
     )
-    user_says("/rollback task-2")
+    user_says("/rollback task-3")
 
-    ctx.job_state.rollback_to_task("task-2")
+    ctx.job_state.rollback_to_task("task-3")
     ctx.save()
 
     console.print("[dim]State after rollback:[/dim]")
     rb_table = Table(show_lines=False)
     rb_table.add_column("Task", style="cyan")
+    rb_table.add_column("Phase", style="magenta")
     rb_table.add_column("Status after rollback")
     for t in plan.tasks:
-        rb_table.add_row(t.id, t.status.value)
+        rb_table.add_row(t.id, getattr(t, "phase", "-") or "-", t.status.value)
     console.print(rb_table)
     console.print()
 
+    console.print(f"  [dim]Domain phase reset to: "
+                  f"{ctx.job_state.current_domain_phase}[/dim]\n")
+
     agent_says("Orchestrator",
-        "Rolled back to task-2. Tasks 2, 3, and 4 have been reset to PENDING. "
-        "Task-1 result is preserved.\n\n"
+        "Rolled back to task-3. Tasks 3, 4, and 5 have been reset to PENDING. "
+        "Task-1 and task-2 results are preserved.\n\n"
+        "The domain phase has reverted to **Implementation**.\n\n"
         "You can now modify inputs, re-run the tests with different parameters, "
-        "or regenerate the documentation. Type `/approve` to re-execute task-2."
+        "or regenerate the documentation. Type `/approve` to re-execute task-3."
     )
 
-    # ── Stage 7: Final state ──────────────────────────────────────────────────
-    section("7 · Final Job State")
+    # ── Stage 9: Final state ──────────────────────────────────────────────────
+    section("9 · Final Job State")
     show_job_state(ctx.job_state)
 
     console.print()
@@ -715,7 +921,7 @@ async def run_live_simulation(job_description: str) -> None:
     sys.path.insert(0, ".")
     from config import config as cfg
     from main import build_system, create_new_job
-    from models.job import WorkflowPhase
+    from models.job import SystemPhase
 
     if cfg.openai_api_key:
         os.environ["OPENAI_API_KEY"] = cfg.openai_api_key
@@ -768,7 +974,7 @@ async def run_live_simulation(job_description: str) -> None:
     agent_says("Orchestrator", response)
     if ctx.job_state.workflow_phase.value not in ("executing", "completed"):
         try:
-            ctx.job_state.transition_to(WorkflowPhase.EXECUTING)
+            ctx.job_state.transition_to(SystemPhase.EXECUTING)
             ctx.save()
         except ValueError:
             pass
@@ -829,7 +1035,7 @@ DEFAULT_JOB = (
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Coworker3 workflow simulation")
     parser.add_argument("--dry-run", action="store_true",
-                        help="Run without any API calls (scripted plan + real tools)")
+                        help="Run without any API calls (scripted PlanWithPhases + real tools)")
     parser.add_argument("--job", default=DEFAULT_JOB,
                         help="Job description to simulate")
     return parser.parse_args()

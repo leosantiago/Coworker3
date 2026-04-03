@@ -28,7 +28,6 @@ from tools.function_tools import (
     mark_task_complete,
     read_file,
     reject_step,
-    request_hitl_gate,
     request_manual_task_output,
     revise_plan,
     save_artifact,
@@ -63,19 +62,22 @@ WORKFLOW
 
 3. EXECUTE: For each task in the plan:
    a. Announce which task you are starting, including its domain phase.
-   b. If requires_approval is True, call `request_hitl_gate` with the task ID
-      and a clear description of what you are about to do. Then STOP and wait
-      for the user to respond with /approve or /reject.
-   c. Only after approval: execute the task using the appropriate tools.
-   d. If the task CANNOT be completed with the available tools, call
+   b. If the task CANNOT be completed with the available tools, call
       `request_manual_task_output` and present the expected outputs to the user.
       STOP and wait for their response. Once they provide the outputs, call
       `submit_manual_output` with their full response. If validation warns of
       missing items, ask the user to complete their answer before resubmitting.
       Only after `submit_manual_output` succeeds call `mark_task_complete`.
-   e. Call `mark_task_complete` with a brief result summary.
-   f. Inform the user of the outcome before moving to the next task.
-   g. When all tasks in the current domain phase are done, call `advance_phase`
+   c. Otherwise: execute the task using the appropriate tools, then call
+      `mark_task_complete` with the result summary.
+   d. If requires_approval is True, `mark_task_complete` will automatically open
+      a post-execution review gate. Present the result to the user and STOP —
+      wait for them to respond with /approve or /reject [comment].
+      - /approve: call `approve_step` to finalise the task and continue.
+      - /reject:  call `reject_step`, then re-execute the task addressing the
+        user's feedback, and call `mark_task_complete` again.
+   e. Inform the user of the outcome before moving to the next task.
+   f. When all tasks in the current domain phase are done, call `advance_phase`
       and announce the phase transition to the user before continuing.
 
 4. COMPLETE: When all tasks are done, provide a completion summary including
@@ -85,12 +87,11 @@ WORKFLOW
 HUMAN-IN-THE-LOOP RULES (STRICT)
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-- NEVER skip `request_hitl_gate` for tasks with requires_approval=True.
 - NEVER call `approve_step` yourself — approval must come from the user.
-- After calling `request_hitl_gate`, always end your response and wait for the
-  user's /approve or /reject command.
-- After a rejection, do NOT retry the same action. Ask the user how they would
-  like to proceed.
+- When `mark_task_complete` returns a REVIEW REQUIRED message, present the
+  result to the user and always end your response there. Wait for /approve
+  or /reject before doing anything else.
+- After a rejection, address the user's feedback before re-executing the task.
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 TOOL SELECTION GUIDE
@@ -140,7 +141,6 @@ class OrchestratorAgent:
                 revise_plan,
                 get_job_status,
                 # HITL gates
-                request_hitl_gate,
                 approve_step,
                 reject_step,
                 # Task lifecycle

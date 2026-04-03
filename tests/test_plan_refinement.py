@@ -61,8 +61,10 @@ async def test_approve_task_gate_records_decision():
     from tools.function_tools import approve_step
 
     state = JobState(description="job")
+    state.plan = _plan_with_phases()          # task-1 exists in the plan
     state.awaiting_hitl_approval = True
     state.pending_gate_id = "task-1"
+    state.workflow_phase = SystemPhase.AWAITING_TASK_APPROVAL
     ctx = make_run_context(state)
 
     await call_tool(approve_step, ctx, gate_id="task-1", comment="looks fine")
@@ -70,6 +72,7 @@ async def test_approve_task_gate_records_decision():
     assert state.awaiting_hitl_approval is False
     assert len(state.user_decisions) == 1
     assert state.user_decisions[0]["decision"] == "approved"
+    assert state.plan.tasks[0].status.value == "completed"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -110,8 +113,10 @@ async def test_reject_task_gate_records_decision():
     from tools.function_tools import reject_step
 
     state = JobState(description="job")
+    state.plan = _plan_with_phases()          # task-1 exists in the plan
     state.awaiting_hitl_approval = True
     state.pending_gate_id = "task-1"
+    state.workflow_phase = SystemPhase.AWAITING_TASK_APPROVAL
     ctx = make_run_context(state)
 
     result = await call_tool(reject_step, ctx, gate_id="task-1", comment="too risky")
@@ -120,6 +125,7 @@ async def test_reject_task_gate_records_decision():
     assert len(state.user_decisions) == 1
     assert state.user_decisions[0]["decision"] == "rejected"
     assert state.user_decisions[0]["comment"] == "too risky"
+    assert state.plan.tasks[0].status.value == "pending"
 
 
 # ─────────────────────────────────────────────────────────────────────────────

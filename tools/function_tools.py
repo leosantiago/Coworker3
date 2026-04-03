@@ -215,47 +215,6 @@ async def get_job_status(ctx: RunContextWrapper[CoworkerContext]) -> str:
 
 
 @function_tool
-async def request_hitl_gate(
-    ctx: RunContextWrapper[CoworkerContext],
-    task_id: str,
-    proposed_action: str,
-) -> str:
-    """
-    Create a human approval gate before executing a significant task.
-
-    Call this before every task that has requires_approval=True.
-    After calling this tool, STOP and wait for the user to respond.
-    The user will type /approve or /reject [comment] to continue.
-    """
-    context = ctx.context
-
-    if not context.config.hitl_enabled:
-        return f"HITL disabled — auto-approving task {task_id}."
-
-    task = context.job_state.plan and context.job_state.plan.get_task(task_id)
-    task_description = task.description if task else task_id
-
-    gate = HitlGate(
-        task_id=task_id,
-        task_description=task_description,
-        proposed_action=proposed_action,
-    )
-    context.pending_gate = gate
-    context.job_state.awaiting_hitl_approval = True
-    context.job_state.pending_gate_id = gate.gate_id
-    context.save()
-
-    return (
-        f"[APPROVAL REQUIRED — gate {gate.gate_id}]\n"
-        f"Task: {task_description}\n"
-        f"Proposed action: {proposed_action}\n\n"
-        f"Please review and respond:\n"
-        f"  /approve           — proceed with this task\n"
-        f"  /reject [comment]  — cancel and provide feedback"
-    )
-
-
-@function_tool
 async def approve_step(
     ctx: RunContextWrapper[CoworkerContext],
     gate_id: str,
@@ -280,22 +239,34 @@ async def approve_step(
         context.save()
         return "Plan approved. You may now begin executing the tasks."
 
-    decision = HitlDecision(
-        gate_id=gate_id_actual,
-        task_id=gate_id_actual,
-        approved=True,
-        user_comment=comment,
-    )
-    context.job_state.record_decision(
-        task_id=decision.task_id, decision="approved", comment=comment
-    )
+    # Task gate: the task has already run — approval finalizes it as COMPLETED.
+    task_id = gate_id_actual
+    context.job_state.record_decision(task_id=task_id, decision="approved", comment=comment)
     context.job_state.awaiting_hitl_approval = False
     context.job_state.pending_gate_id = None
     context.pending_gate = None
-    context.job_state.status = JobStatus.IN_PROGRESS
-    context.save()
 
-    return "Approved. Proceeding with task execution."
+    task = context.job_state.plan and context.job_state.plan.get_task(task_id)
+    if task is not None:
+        task.status = TaskStatus.COMPLETED
+        if task_id not in context.job_state.completed_steps:
+            context.job_state.completed_steps.append(task_id)
+
+    context.job_state.status = JobStatus.IN_PROGRESS
+    try:
+        context.job_state.transition_to(WorkflowPhase.EXECUTING)
+    except ValueError:
+        pass
+
+    if context.job_state.plan and context.job_state.plan.is_complete():
+        context.job_state.status = JobStatus.COMPLETED
+        try:
+            context.job_state.transition_to(WorkflowPhase.COMPLETED)
+        except ValueError:
+            pass
+
+    context.save()
+    return f"Task {task_id!r} approved and marked complete."
 
 
 @function_tool
@@ -325,14 +296,25 @@ async def reject_step(
             f"then present it to the user for approval again."
         )
 
-    # Task-level rejection → record decision and reset
-    context.job_state.record_decision(
-        task_id=gate_id_actual, decision="rejected", comment=comment
-    )
+    # Task-level rejection → reset task so it can be retried.
+    task_id = gate_id_actual
+    context.job_state.record_decision(task_id=task_id, decision="rejected", comment=comment)
+
+    task = context.job_state.plan and context.job_state.plan.get_task(task_id)
+    if task is not None:
+        task.status = TaskStatus.PENDING
+        task.result = None
+
+    try:
+        context.job_state.transition_to(WorkflowPhase.EXECUTING)
+    except ValueError:
+        pass
+
     context.save()
     return (
-        f"Task {gate_id_actual!r} rejected. Reason: {comment or 'no comment provided'}.\n"
-        f"The task has been reset. Ask the user how they would like to proceed."
+        f"Task {task_id!r} output rejected. Reason: {comment or 'no comment provided'}.\n"
+        f"The task has been reset to PENDING. Ask the user how they would like to proceed, "
+        f"then re-execute and call mark_task_complete again."
     )
 
 
@@ -348,16 +330,21 @@ async def mark_task_complete(
     result_summary: str,
 ) -> str:
     """
-    Mark a task as completed and record the result.
+    Record the result of a completed task.
 
-    Do NOT call this if the HITL gate has not been cleared yet — the job state
-    check will reject the call.
+    For tasks with requires_approval=True this opens a post-execution review
+    gate — the task is not finalised until the user responds /approve or /reject.
+    Present the result to the user and STOP; wait for their response.
+
+    For tasks with requires_approval=False the task is marked COMPLETED immediately.
+
+    Do NOT call this if another HITL gate is already open.
     """
     context = ctx.context
 
     if context.job_state.awaiting_hitl_approval:
         return (
-            "Cannot mark task complete: a human approval gate is still open. "
+            "Cannot mark task complete: a human approval gate is already open. "
             "Wait for the user to /approve or /reject first."
         )
 
@@ -371,12 +358,43 @@ async def mark_task_complete(
     if task is None:
         return f"Task {task_id!r} not found in the plan."
 
-    task.status = TaskStatus.COMPLETED
     task.result = result_summary
+
+    # Tasks that require approval: open a post-execution review gate.
+    if task.requires_approval:
+        if not context.config.hitl_enabled:
+            # HITL disabled — skip the gate and complete immediately.
+            pass
+        else:
+            gate = HitlGate(
+                task_id=task_id,
+                task_description=task.description,
+                proposed_action=f"Review output of: {task.description}",
+            )
+            context.pending_gate = gate
+            context.job_state.awaiting_hitl_approval = True
+            context.job_state.pending_gate_id = task_id
+            task.status = TaskStatus.IN_PROGRESS
+            try:
+                context.job_state.transition_to(WorkflowPhase.AWAITING_TASK_APPROVAL)
+            except ValueError:
+                pass
+            context.save()
+            preview = result_summary[:300] + ("…" if len(result_summary) > 300 else "")
+            return (
+                f"[REVIEW REQUIRED — task {task_id}]\n"
+                f"Task: {task.description}\n\n"
+                f"Result preview:\n{preview}\n\n"
+                f"Present this output to the user and ask for their decision:\n"
+                f"  /approve           — accept the result and continue\n"
+                f"  /reject [comment]  — reject and describe what needs to change"
+            )
+
+    # No approval required — mark COMPLETED immediately.
+    task.status = TaskStatus.COMPLETED
     context.job_state.completed_steps.append(task_id)
     context.job_state.status = JobStatus.IN_PROGRESS
 
-    # Promote to COMPLETED when every task is done
     if context.job_state.plan.is_complete():
         context.job_state.status = JobStatus.COMPLETED
         try:
@@ -385,7 +403,6 @@ async def mark_task_complete(
             pass
 
     context.save()
-
     return f"Task {task_id!r} marked complete. Result recorded."
 
 
