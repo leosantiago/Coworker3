@@ -65,7 +65,10 @@ class PlannerAgent:
         )
 
     async def generate_plan(
-        self, job_description: str, rag_context: str | None = None
+        self,
+        job_description: str,
+        rag_context: str | None = None,
+        skill_bodies: list[str] | None = None,
     ) -> PlanWithPhases:
         """
         Generate a task plan for the given job description.
@@ -75,23 +78,16 @@ class PlannerAgent:
             rag_context:     Optional text retrieved from the knowledge base.
                              When provided it is prepended to the prompt so the
                              Planner can follow any stored instructions or constraints.
+            skill_bodies:    Optional full text of skills the Orchestrator has
+                             activated. When provided, the Planner is told to
+                             follow these procedures when structuring the plan.
 
         Returns:
             A validated PlanWithPhases object with tasks and domain phases.
         """
         logger.info("Generating plan for job: %s", job_description[:80])
 
-        if rag_context:
-            prompt = (
-                f"Knowledge base context (use this to shape the plan):\n"
-                f"{rag_context}\n\n"
-                f"---\n\n"
-                f"Job description:\n{job_description}"
-            )
-            logger.info("Planner received %d chars of RAG context", len(rag_context))
-        else:
-            prompt = f"Job description:\n{job_description}"
-
+        prompt = self._compose_prompt(job_description, rag_context, skill_bodies)
         result = await Runner.run(self._agent, prompt)
         plan: PlanWithPhases = result.final_output
         logger.info(
@@ -102,13 +98,20 @@ class PlannerAgent:
         )
         return plan
 
-    async def refine_plan(self, current_plan: Plan, feedback: str) -> PlanWithPhases:
+    async def refine_plan(
+        self,
+        current_plan: Plan,
+        feedback: str,
+        skill_bodies: list[str] | None = None,
+    ) -> PlanWithPhases:
         """
         Revise an existing plan based on user feedback.
 
         Args:
             current_plan: The plan to revise (Plan or PlanWithPhases).
             feedback:     User instructions describing the desired changes.
+            skill_bodies: Optional active-skill procedures to keep the revision
+                          aligned with the established methodology.
 
         Returns:
             A new validated PlanWithPhases object incorporating the feedback.
@@ -120,7 +123,46 @@ class PlannerAgent:
             f"User feedback:\n{feedback}\n\n"
             f"Produce a revised plan that addresses the feedback."
         )
+        prompt = self._prepend_skills(prompt, skill_bodies)
         result = await Runner.run(self._agent, prompt)
         revised: PlanWithPhases = result.final_output
         logger.info("Revised plan has %d tasks", len(revised.tasks))
         return revised
+
+    # ──────────────────────────────────────────────
+    # Prompt composition
+    # ──────────────────────────────────────────────
+
+    @staticmethod
+    def _prepend_skills(prompt: str, skill_bodies: list[str] | None) -> str:
+        """Prepend active-skill procedures to a prompt, if any are provided."""
+        if not skill_bodies:
+            return prompt
+        skills_block = "\n\n".join(skill_bodies)
+        return (
+            f"ACTIVE SKILL PROCEDURES — follow these methodologies when "
+            f"structuring the plan (phases, tasks, dependencies, conditional "
+            f"logic):\n{skills_block}\n\n---\n\n{prompt}"
+        )
+
+    def _compose_prompt(
+        self,
+        job_description: str,
+        rag_context: str | None,
+        skill_bodies: list[str] | None,
+    ) -> str:
+        """Build the generate_plan prompt from job, RAG context, and skills."""
+        if rag_context:
+            prompt = (
+                f"Knowledge base context (use this to shape the plan):\n"
+                f"{rag_context}\n\n"
+                f"---\n\n"
+                f"Job description:\n{job_description}"
+            )
+            logger.info("Planner received %d chars of RAG context", len(rag_context))
+        else:
+            prompt = f"Job description:\n{job_description}"
+
+        if skill_bodies:
+            logger.info("Planner received %d active skill(s)", len(skill_bodies))
+        return self._prepend_skills(prompt, skill_bodies)

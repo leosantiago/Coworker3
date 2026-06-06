@@ -101,6 +101,11 @@ class JobState(BaseModel):
     # RAG — ChromaDB collection for this job's knowledge base
     chroma_collection_name: Optional[str] = None
 
+    # Skills — names of skills whose bodies are currently loaded into the
+    # Orchestrator context. Bodies themselves live on disk (skills/) and are
+    # re-hydrated on resume; only the names are persisted here.
+    active_skill_names: list[str] = Field(default_factory=list)
+
     # HITL gate state
     awaiting_hitl_approval: bool = False
     pending_gate_id: Optional[str] = None

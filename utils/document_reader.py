@@ -13,6 +13,7 @@ Usage:
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
 
 
@@ -24,6 +25,30 @@ _FORMAT_LABELS: dict[str, str] = {
     ".pdf": "PDF",
     ".docx": "Word document",
 }
+
+SUPPORTED_EXTENSIONS: frozenset[str] = frozenset(_FORMAT_LABELS)
+
+
+def iter_supported_files(directory: Path, recursive: bool = True) -> Iterator[Path]:
+    """Yield every supported document file under *directory*, sorted.
+
+    Args:
+        directory: Folder to scan.
+        recursive: If True (default), descend into subdirectories.
+
+    Raises:
+        FileNotFoundError: If the directory does not exist.
+        NotADirectoryError: If the path exists but is not a directory.
+    """
+    if not directory.exists():
+        raise FileNotFoundError(f"Directory not found: {directory}")
+    if not directory.is_dir():
+        raise NotADirectoryError(f"Not a directory: {directory}")
+
+    pattern = "**/*" if recursive else "*"
+    for path in sorted(directory.glob(pattern)):
+        if path.is_file() and path.suffix.lower() in SUPPORTED_EXTENSIONS:
+            yield path
 
 
 def read_document(path: Path) -> tuple[str, str]:

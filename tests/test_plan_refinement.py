@@ -160,7 +160,9 @@ async def test_revise_plan_calls_planner_refine():
 
     await call_tool(revise_plan, ctx, feedback="add a review phase")
 
-    ctx.context.planner.refine_plan.assert_called_once_with(original_plan, "add a review phase")
+    ctx.context.planner.refine_plan.assert_called_once_with(
+        original_plan, "add a review phase", skill_bodies=None
+    )
 
 
 async def test_revise_plan_updates_job_state_plan():

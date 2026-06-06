@@ -11,7 +11,7 @@ The Orchestrator is the only agent the user interacts with directly. It:
 
 from __future__ import annotations
 
-from agents import Agent, Runner
+from agents import Agent, RunContextWrapper, Runner
 
 from context import CoworkerContext
 from tools.function_tools import (
@@ -23,8 +23,11 @@ from tools.function_tools import (
     get_expert_answer,
     get_job_status,
     get_phase_status,
+    ingest_document,
     ingest_knowledge,
+    list_skills,
     list_workspace_files,
+    load_skill,
     mark_task_complete,
     read_file,
     reject_step,
@@ -32,6 +35,7 @@ from tools.function_tools import (
     revise_plan,
     save_artifact,
     submit_manual_output,
+    unload_skill,
     write_file,
 )
 from utils.logger import get_logger
@@ -59,6 +63,14 @@ WORKFLOW
      b. If rejected: call `reject_step`, then immediately call `revise_plan`
         with the user's comment as feedback. Present the revised plan and ask
         for approval again. Repeat until the user approves.
+
+   IMPORTANT — SKILLS BEFORE PLANNING: A catalog of available skills (reusable
+   procedures, e.g. "how to plan an office relocation") is shown to you below
+   under AVAILABLE SKILLS. If any skill matches the user's job — check its
+   description and triggers — call `load_skill` with that skill's name BEFORE
+   calling `create_plan`. The loaded procedure is passed to the Planner so the
+   plan follows the established methodology instead of being improvised. If no
+   skill matches, proceed without one.
 
 3. EXECUTE: For each task in the plan:
    a. Announce which task you are starting, including its domain phase.
@@ -102,7 +114,11 @@ TOOL SELECTION GUIDE
 - list_workspace_files   → inspect what files exist
 - generate_document      → produce Markdown reports, summaries, or documentation
 - get_expert_answer      → query the knowledge base for domain-specific information
-- ingest_knowledge       → add reference material to the knowledge base
+- ingest_knowledge       → add raw text to the knowledge base
+- ingest_document        → load a file or folder from disk into the job KB (scope="job")
+                            or the shared cross-job KB (scope="global"). Use this
+                            when the user asks to "load", "ingest", or "add" a
+                            document/file/folder by path or name.
 - save_artifact          → register an important output file
 - get_job_status         → check overall progress at any time
 - revise_plan                 → revise the current plan based on user feedback; re-opens plan approval
@@ -110,6 +126,9 @@ TOOL SELECTION GUIDE
 - get_phase_status            → show current domain phase progress summary
 - request_manual_task_output  → pause and ask the user to supply outputs for a non-automatable task
 - submit_manual_output        → validate and store the user's manual output, then unblock execution
+- list_skills                 → list available reusable procedures and their triggers
+- load_skill                  → activate a skill's full procedure (do this BEFORE create_plan when one matches)
+- unload_skill                → deactivate a skill once its phase is finished, to free context
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 COMMUNICATION STYLE
@@ -120,6 +139,45 @@ COMMUNICATION STYLE
 - When a task fails, explain what went wrong and suggest remediation options.
 - Always be transparent about the current state of the job.
 """.strip()
+
+
+def _build_instructions(
+    run_context: RunContextWrapper[CoworkerContext], agent: Agent
+) -> str:
+    """
+    Dynamic instructions builder (Option-B skill injection).
+
+    The SDK calls this every turn with the live RunContextWrapper. We append two
+    things to the static base prompt:
+      1. The skill CATALOG (descriptions only) — so the Orchestrator always knows
+         which skills exist and can decide to load one.
+      2. The full BODY of every currently-active skill — so the loaded procedure
+         is in-context for as long as it stays active.
+    """
+    context = getattr(run_context, "context", None)
+    parts = [_ORCHESTRATOR_INSTRUCTIONS]
+
+    registry = getattr(context, "skill_registry", None) if context else None
+    if registry is not None and len(registry) > 0:
+        catalog = registry.render_catalog()
+        if catalog:
+            parts.append(
+                "\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\nAVAILABLE SKILLS\n"
+                "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n" + catalog
+            )
+
+    active = getattr(context, "active_skills", None) if context else None
+    if active:
+        bodies = "\n\n".join(
+            f"### SKILL: {name}\n{body}" for name, body in active.items()
+        )
+        parts.append(
+            "\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\nACTIVE SKILL PROCEDURES "
+            "(follow these faithfully)\n"
+            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n" + bodies
+        )
+
+    return "\n".join(parts)
 
 
 class OrchestratorAgent:
@@ -134,7 +192,7 @@ class OrchestratorAgent:
     def __init__(self, model: str = "gpt-4o") -> None:
         self._agent = Agent(
             name="Orchestrator",
-            instructions=_ORCHESTRATOR_INSTRUCTIONS,
+            instructions=_build_instructions,
             tools=[
                 # Plan management
                 create_plan,
@@ -157,12 +215,17 @@ class OrchestratorAgent:
                 # Expert / RAG
                 get_expert_answer,
                 ingest_knowledge,
+                ingest_document,
                 # Domain phase management
                 advance_phase,
                 get_phase_status,
                 # Manual task output (non-automatable tasks)
                 request_manual_task_output,
                 submit_manual_output,
+                # Skills (procedural knowledge)
+                list_skills,
+                load_skill,
+                unload_skill,
             ],
             model=model,
         )

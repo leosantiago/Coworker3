@@ -17,6 +17,7 @@ Adding a new tool:
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from agents import RunContextWrapper, function_tool
 
@@ -25,6 +26,7 @@ from models.hitl import HitlGate, HitlDecision
 from models.job import JobStatus, WorkflowPhase
 from models.plan import TaskStatus
 from tools.tool_registry import TOOL_REGISTRY
+from utils.document_reader import iter_supported_files, read_document
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -65,8 +67,9 @@ async def create_plan(
                 f"[Source: {doc.source}]\n{doc.text}" for doc in docs
             )
 
+    skill_bodies = list(context.active_skills.values()) or None
     plan = await context.planner.generate_plan(
-        job_description, rag_context=rag_context or None
+        job_description, rag_context=rag_context or None, skill_bodies=skill_bodies
     )
     context.job_state.plan = plan
     context.job_state.description = job_description
@@ -133,7 +136,10 @@ async def revise_plan(
     if context.job_state.plan is None:
         return "No plan exists to revise. Call create_plan first."
 
-    revised = await context.planner.refine_plan(context.job_state.plan, feedback)
+    skill_bodies = list(context.active_skills.values()) or None
+    revised = await context.planner.refine_plan(
+        context.job_state.plan, feedback, skill_bodies=skill_bodies
+    )
 
     context.job_state.plan = revised
     context.job_state.status = JobStatus.PLANNING
@@ -569,6 +575,89 @@ async def ingest_knowledge(
     return f"Stored {count} knowledge chunks from source '{source}'."
 
 
+@function_tool
+async def ingest_document(
+    ctx: RunContextWrapper[CoworkerContext],
+    path: str,
+    scope: str = "job",
+) -> str:
+    """
+    Load a document (or directory of documents) from disk into a knowledge base.
+
+    Supported formats: .txt, .md, .rst, .pdf, .docx. Directories are scanned
+    recursively for supported files. Use this when the user asks something like
+    "load the offices doc" or "add the files in docs/ to the knowledge base".
+
+    Args:
+        path:  File or directory path. Relative paths resolve against the
+               current working directory.
+        scope: Either "job" (default — ingest into this job's KB) or "global"
+               (ingest into the shared, cross-job KB visible to every job).
+    """
+    if not TOOL_REGISTRY.is_available("ingest_document"):
+        return TOOL_REGISTRY.unavailable_message("ingest_document")
+
+    scope_norm = scope.strip().lower()
+    if scope_norm not in {"job", "global"}:
+        return (
+            f"Invalid scope '{scope}'. Use 'job' for this job's KB or "
+            f"'global' for the shared cross-job KB."
+        )
+
+    retriever = ctx.context.retriever
+    if scope_norm == "global" and retriever._shared_store is None:
+        return "Shared KB is not configured for this session; cannot ingest with scope='global'."
+
+    target = Path(path).expanduser()
+    if not target.exists():
+        return f"Path not found: {path}"
+
+    def _ingest_text(text: str, source: str) -> int:
+        if scope_norm == "global":
+            return retriever.ingest_shared(text, source=source)
+        return retriever.ingest(text, source=source)
+
+    scope_label = "shared KB" if scope_norm == "global" else "job KB"
+
+    if target.is_file():
+        try:
+            text, fmt = read_document(target)
+        except (FileNotFoundError, ValueError, ImportError) as exc:
+            return f"Failed to read {target.name}: {exc}"
+        if not text.strip():
+            return f"Skipped empty file: {target.name}"
+        chunks = _ingest_text(text, source=target.name)
+        return f"Loaded {chunks} chunks from {target.name} ({fmt}) into {scope_label}."
+
+    # Directory: recursively ingest supported files
+    files = list(iter_supported_files(target, recursive=True))
+    if not files:
+        return f"No supported files found under {target}."
+
+    total_chunks = 0
+    succeeded = 0
+    failures: list[str] = []
+    for file_path in files:
+        try:
+            text, _fmt = read_document(file_path)
+            if not text.strip():
+                continue
+            total_chunks += _ingest_text(text, source=file_path.name)
+            succeeded += 1
+        except Exception as exc:
+            failures.append(f"{file_path.name}: {exc}")
+
+    summary = (
+        f"Loaded {succeeded}/{len(files)} files ({total_chunks} chunks) "
+        f"from {target} into {scope_label}."
+    )
+    if failures:
+        summary += " Failures: " + "; ".join(failures[:5])
+        if len(failures) > 5:
+            summary += f" (+{len(failures) - 5} more)"
+    return summary
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Domain phase management
 # ─────────────────────────────────────────────────────────────────────────────
@@ -734,3 +823,80 @@ async def submit_manual_output(
         f"The output has also been added to the knowledge base for later retrieval.\n"
         f"You may now call mark_task_complete to finalize the task."
     )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Skills — procedural knowledge loaded on demand
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+@function_tool
+async def list_skills(ctx: RunContextWrapper[CoworkerContext]) -> str:
+    """
+    List every available skill with its description and triggers.
+
+    A skill is a reusable procedure (e.g. how to plan an office relocation).
+    Call this when you are unsure which skill applies, or when the user asks
+    what you can do. The skill catalog is also shown to you automatically, so
+    you usually only need this for a refresher or for the full trigger list.
+    """
+    context = ctx.context
+    registry = context.skill_registry
+    if registry is None or len(registry) == 0:
+        return "No skills are available."
+
+    lines = ["Available skills:\n"]
+    for meta in registry.list_descriptions():
+        active = " [ACTIVE]" if meta["name"] in context.active_skills else ""
+        trig = f"\n      triggers: {', '.join(meta['triggers'])}" if meta["triggers"] else ""
+        phase = f"\n      best for phase: {meta['phase_hint']}" if meta["phase_hint"] else ""
+        lines.append(f"  • {meta['name']}{active}: {meta['description']}{trig}{phase}")
+    return "\n".join(lines)
+
+
+@function_tool
+async def load_skill(ctx: RunContextWrapper[CoworkerContext], skill_name: str) -> str:
+    """
+    Load a skill's full procedure into your active context.
+
+    Once loaded, the skill body stays available to you (and to the Planner when
+    you call create_plan) for the rest of the job, until you call unload_skill.
+    Load a matching skill BEFORE create_plan so the plan follows its methodology.
+
+    Args:
+        skill_name: The exact name of the skill to load (see list_skills).
+    """
+    context = ctx.context
+    if context.skill_registry is None or len(context.skill_registry) == 0:
+        return "Skills are not available in this session."
+
+    try:
+        body = context.activate_skill(skill_name)
+    except ValueError as exc:
+        return f"Could not load skill: {exc}"
+
+    context.save()
+    return (
+        f"Skill '{skill_name}' is now active. Follow its procedure for the "
+        f"relevant tasks. Full procedure:\n\n{body}"
+    )
+
+
+@function_tool
+async def unload_skill(ctx: RunContextWrapper[CoworkerContext], skill_name: str) -> str:
+    """
+    Remove a previously-loaded skill from your active context.
+
+    Use this to free prompt budget once a skill's phase is complete and its
+    procedure is no longer needed.
+
+    Args:
+        skill_name: The exact name of the skill to unload.
+    """
+    context = ctx.context
+    removed = context.deactivate_skill(skill_name)
+    context.save()
+    if not removed:
+        return f"Skill '{skill_name}' was not active; nothing to unload."
+    remaining = ", ".join(context.active_skills) or "(none)"
+    return f"Skill '{skill_name}' unloaded. Still active: {remaining}."

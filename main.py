@@ -6,7 +6,9 @@ Usage:
     python main.py                        # Start a new job
     python main.py --list                 # List saved sessions
     python main.py --load <job_id>        # Resume an existing session
-    python main.py --load-kb <file>       # Load a text file into the knowledge base
+    python main.py --load-kb <path>       # Load a file or directory into this job's knowledge base
+    python main.py --load-kb-global <path># Load into the shared KB (visible to every job)
+    python main.py --list-kb [job_id]     # List documents in a job's knowledge base (or all)
     python main.py --debug                # Enable verbose logging
 """
 
@@ -32,11 +34,12 @@ from models.job import JobState, WorkflowPhase
 from rag.embeddings import EmbeddingService
 from rag.retriever import Retriever
 from rag.vector_store import ChromaVectorStore
+from skills.skill_registry import SkillRegistry
 from storage.session_manager import SessionManager
 from tools.code_executor import CodeExecutorTool
 from tools.document_generator import DocumentGeneratorTool
 from tools.file_manager import FileManagerTool
-from utils.document_reader import read_document
+from utils.document_reader import iter_supported_files, read_document
 from utils.logger import setup_logging
 
 console = Console()
@@ -67,11 +70,16 @@ def build_system(job_state: JobState) -> CoworkerContext:
         collection_name=collection_name,
         persist_directory=config.chroma_persist_dir,
     )
+    shared_store = ChromaVectorStore(
+        collection_name=config.chroma_collection_prefix + config.chroma_shared_collection,
+        persist_directory=config.chroma_persist_dir,
+    )
     retriever = Retriever(
         embedding_service=embedding_service,
         vector_store=vector_store,
         chunk_size=config.rag_chunk_size,
         chunk_overlap=config.rag_chunk_overlap,
+        shared_store=shared_store,
     )
 
     # Tool implementations
@@ -81,6 +89,14 @@ def build_system(job_state: JobState) -> CoworkerContext:
     )
     file_manager = FileManagerTool(workspace_dir=config.workspace_dir)
     doc_generator = DocumentGeneratorTool(output_dir=config.output_dir)
+
+    # Skills — registry of procedural knowledge (descriptions injected into the
+    # Orchestrator prompt; bodies loaded on demand). Empty when skills_dir is absent.
+    skill_registry = (
+        SkillRegistry.from_directory(config.skills_dir)
+        if config.skills_enabled
+        else SkillRegistry([])
+    )
 
     # Agents
     planner = PlannerAgent(model=config.model)
@@ -98,6 +114,7 @@ def build_system(job_state: JobState) -> CoworkerContext:
         doc_generator=doc_generator,
         planner=planner,
         expert=expert,
+        skill_registry=skill_registry,
     )
 
     return ctx, orchestrator
@@ -136,6 +153,50 @@ def list_sessions_table() -> None:
             s["updated_at"][:16],
         )
     console.print(table)
+
+
+def list_kb_table(job_id: str | None) -> None:
+    """
+    Print the sources stored in a job's knowledge base.
+
+    If *job_id* is None, every collection under the configured Chroma directory
+    is listed. Pass a job_id to inspect a single collection.
+    """
+    import chromadb
+
+    client = chromadb.PersistentClient(path=config.chroma_persist_dir)
+
+    if job_id:
+        target = config.chroma_collection_prefix + job_id
+        existing = {getattr(c, "name", c) for c in client.list_collections()}
+        if target not in existing:
+            console.print(f"[red]No knowledge base found for job {job_id!r}.[/red]")
+            return
+        collection_names = [target]
+    else:
+        collection_names = sorted(
+            getattr(c, "name", c) for c in client.list_collections()
+        )
+        if not collection_names:
+            console.print("[dim]No knowledge bases found.[/dim]")
+            return
+
+    for name in collection_names:
+        store = ChromaVectorStore(
+            collection_name=name,
+            persist_directory=config.chroma_persist_dir,
+        )
+        sources = store.list_sources()
+        title = f"KB: {name} ({store.count()} chunks)"
+        if not sources:
+            console.print(f"[dim]{title} — empty[/dim]")
+            continue
+        table = Table(title=title, show_lines=False)
+        table.add_column("Source", style="cyan")
+        table.add_column("Chunks", justify="right", style="green")
+        for source, chunks in sorted(sources.items()):
+            table.add_row(source, str(chunks))
+        console.print(table)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -231,6 +292,27 @@ async def handle_slash_command(
             console.print(Markdown("\n".join(lines)))
         return True, None
 
+    elif cmd == "/skills":
+        registry = ctx.skill_registry
+        if registry is None or len(registry) == 0:
+            console.print("[dim]No skills available.[/dim]")
+            return True, None
+        table = Table(title="Skills", show_lines=False)
+        table.add_column("Name", style="cyan")
+        table.add_column("Active", justify="center", style="green")
+        table.add_column("Phase", style="magenta")
+        table.add_column("Description")
+        for meta in registry.list_descriptions():
+            active = "●" if meta["name"] in ctx.active_skills else ""
+            table.add_row(
+                meta["name"],
+                active,
+                meta["phase_hint"] or "-",
+                meta["description"],
+            )
+        console.print(table)
+        return True, None
+
     elif cmd == "/help":
         help_text = (
             "**Available Commands**\n\n"
@@ -240,6 +322,7 @@ async def handle_slash_command(
             "| /reject [comment]  | Reject — triggers plan revision loop if at plan stage |\n"
             "| /rollback <task_id>| Roll back to a previous task |\n"
             "| /plan              | Show the current task plan |\n"
+            "| /skills            | List available skills and which are active |\n"
             "| /status            | Get a job status update |\n"
             "| /artifacts         | List produced artifacts |\n"
             "| /save              | Save the session to disk |\n"
@@ -313,6 +396,113 @@ async def conversation_loop(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Knowledge base ingestion
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def ingest_kb_file(path: Path, retriever: Retriever) -> int:
+    """Ingest a single document into the given retriever. Returns chunks added."""
+    try:
+        text, fmt = read_document(path)
+    except FileNotFoundError:
+        console.print(f"[red]File not found: {path}[/red]")
+        return 0
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        return 0
+    except ImportError as exc:
+        console.print(f"[red]{exc}[/red]")
+        return 0
+
+    if not text.strip():
+        console.print(f"[yellow]Skipped (empty): {path.name}[/yellow]")
+        return 0
+
+    count = retriever.ingest(text, source=path.name)
+    console.print(
+        f"[green]Loaded {count} chunks from {path.name} ({fmt}).[/green]"
+    )
+    return count
+
+
+def ingest_kb_directory(directory: Path, retriever: Retriever) -> None:
+    """Recursively ingest every supported file under *directory*."""
+    files = list(iter_supported_files(directory, recursive=True))
+    if not files:
+        console.print(
+            f"[yellow]No supported files found under {directory}.[/yellow]"
+        )
+        return
+
+    console.print(
+        f"[cyan]Ingesting {len(files)} file(s) from {directory}...[/cyan]"
+    )
+    total_chunks = 0
+    failed = 0
+    for path in files:
+        try:
+            total_chunks += ingest_kb_file(path, retriever)
+        except Exception as exc:  # ingestion of one file shouldn't kill the batch
+            console.print(f"[red]Failed to ingest {path.name}: {exc}[/red]")
+            failed += 1
+
+    summary = (
+        f"[bold green]Done. {len(files) - failed}/{len(files)} files, "
+        f"{total_chunks} chunks total.[/bold green]"
+    )
+    if failed:
+        summary += f" [red]{failed} failed.[/red]"
+    console.print(summary)
+
+
+def ingest_kb_path(path: Path, retriever: Retriever) -> None:
+    """Dispatch ingestion: directory → recursive batch; file → single ingest."""
+    if not path.exists():
+        console.print(f"[red]Knowledge path not found: {path}[/red]")
+        return
+    if path.is_dir():
+        ingest_kb_directory(path, retriever)
+    else:
+        ingest_kb_file(path, retriever)
+
+
+def list_skills_table() -> None:
+    """Print a rich table of all skills discovered under the configured skills_dir."""
+    registry = SkillRegistry.from_directory(config.skills_dir)
+    if len(registry) == 0:
+        console.print(f"[dim]No skills found under {config.skills_dir}/[/dim]")
+        return
+    table = Table(title=f"Skills ({config.skills_dir}/)", show_lines=True)
+    table.add_column("Name", style="cyan", no_wrap=True)
+    table.add_column("Phase", style="magenta")
+    table.add_column("Triggers")
+    table.add_column("Description")
+    for meta in registry.list_descriptions():
+        table.add_row(
+            meta["name"],
+            meta["phase_hint"] or "-",
+            ", ".join(meta["triggers"]) or "-",
+            meta["description"],
+        )
+    console.print(table)
+
+
+def build_shared_retriever() -> Retriever:
+    """Build a Retriever whose primary store is the cross-job shared collection."""
+    embedding_service = EmbeddingService(model=config.embedding_model)
+    shared_store = ChromaVectorStore(
+        collection_name=config.chroma_collection_prefix + config.chroma_shared_collection,
+        persist_directory=config.chroma_persist_dir,
+    )
+    return Retriever(
+        embedding_service=embedding_service,
+        vector_store=shared_store,
+        chunk_size=config.rag_chunk_size,
+        chunk_overlap=config.rag_chunk_overlap,
+    )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Entry point
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -326,8 +516,37 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--load", metavar="JOB_ID", help="Resume an existing session.")
     parser.add_argument(
         "--load-kb",
-        metavar="FILE",
-        help="Load a text file into the knowledge base at startup.",
+        metavar="PATH",
+        help=(
+            "Load a file or directory into the knowledge base at startup. "
+            "Directories are scanned recursively for supported formats "
+            "(.txt, .md, .rst, .pdf, .docx)."
+        ),
+    )
+    parser.add_argument(
+        "--load-kb-global",
+        metavar="PATH",
+        help=(
+            "Ingest a file or directory into the SHARED knowledge base, which "
+            "every job reads alongside its own per-job KB. Runs and exits — "
+            "does not start or resume a job."
+        ),
+    )
+    parser.add_argument(
+        "--list-kb",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="JOB_ID",
+        help=(
+            "List the documents stored in a job's knowledge base. "
+            "With no JOB_ID, every collection is listed."
+        ),
+    )
+    parser.add_argument(
+        "--list-skills",
+        action="store_true",
+        help="List all available skills (procedural knowledge) and exit.",
     )
     parser.add_argument("--debug", action="store_true", help="Enable verbose debug logging.")
     return parser.parse_args()
@@ -355,6 +574,21 @@ async def main() -> None:
     # --list: show sessions and exit
     if args.list:
         list_sessions_table()
+        return
+
+    # --list-kb: show KB sources and exit
+    if args.list_kb is not None:
+        list_kb_table(args.list_kb or None)
+        return
+
+    # --list-skills: show available skills and exit
+    if args.list_skills:
+        list_skills_table()
+        return
+
+    # --load-kb-global: ingest into the shared KB and exit
+    if args.load_kb_global:
+        ingest_kb_path(Path(args.load_kb_global), build_shared_retriever())
         return
 
     session_manager = SessionManager(config.sessions_dir)
@@ -395,25 +629,13 @@ async def main() -> None:
     if job_state.conversation_history:
         ctx.conversation_history = job_state.conversation_history
 
-    # --load-kb: ingest a knowledge file (txt, md, pdf, docx, ...)
+    # Restore any skills that were active when the session was saved.
+    if job_state.active_skill_names:
+        ctx.rehydrate_skills()
+
+    # --load-kb: ingest a knowledge file or directory into this job's KB
     if args.load_kb:
-        kb_path = Path(args.load_kb)
-        try:
-            text, fmt = read_document(kb_path)
-            if not text.strip():
-                console.print(f"[yellow]Warning: {kb_path.name} appears to be empty.[/yellow]")
-            else:
-                count = ctx.expert.ingest_knowledge(text, source=kb_path.name)
-                console.print(
-                    f"[green]Loaded {count} chunks from {kb_path.name} "
-                    f"({fmt}) into knowledge base.[/green]"
-                )
-        except FileNotFoundError:
-            console.print(f"[red]Knowledge file not found: {args.load_kb}[/red]")
-        except ValueError as exc:
-            console.print(f"[red]{exc}[/red]")
-        except ImportError as exc:
-            console.print(f"[red]{exc}[/red]")
+        ingest_kb_path(Path(args.load_kb), ctx.retriever)
 
     # Run the conversation loop
     await conversation_loop(ctx, orchestrator, initial_message=initial_message)
