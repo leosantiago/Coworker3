@@ -103,6 +103,14 @@ TOOL_REGISTRY = ToolRegistry(
             is_implemented=True,
         ),
         ToolDefinition(
+            name="ingest_document",
+            description=(
+                "Load a file or directory from disk into the job's KB or the "
+                "shared cross-job KB. Supports .txt/.md/.rst/.pdf/.docx."
+            ),
+            is_implemented=True,
+        ),
+        ToolDefinition(
             name="get_expert_answer",
             description="Query the Expert Agent for domain-specific knowledge.",
             is_implemented=True,

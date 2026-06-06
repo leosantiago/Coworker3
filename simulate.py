@@ -197,12 +197,18 @@ def _build_dry_context(job_state):
     sys.path.insert(0, ".")
     from config import Config
     from context import CoworkerContext
+    from skills.skill_registry import SkillRegistry
     from storage.session_manager import SessionManager
     from tools.code_executor import CodeExecutorTool
     from tools.file_manager import FileManagerTool
     from tools.document_generator import DocumentGeneratorTool
 
     cfg = Config()
+    skill_registry = (
+        SkillRegistry.from_directory(cfg.skills_dir)
+        if cfg.skills_enabled
+        else SkillRegistry([])
+    )
     return CoworkerContext(
         config=cfg,
         job_state=job_state,
@@ -214,6 +220,7 @@ def _build_dry_context(job_state):
         doc_generator=DocumentGeneratorTool(output_dir=cfg.output_dir),
         planner=None,
         expert=_NullExpert(),
+        skill_registry=skill_registry,
     )
 
 
@@ -838,6 +845,233 @@ async def run_dry_simulation(job_description: str) -> None:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# DRY-RUN: skill-driven planning simulation (no API calls)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+# Scripted relocation plan — what the Planner WOULD return once the office
+# relocation skill is loaded. Mirrors the 6 phases from the skill methodology.
+def _make_scripted_relocation_plan():
+    from models.plan import Task, WorkflowDefinition, PlanWithPhases
+    wd = WorkflowDefinition(
+        phases=["Preparation", "Infrastructure Setup", "Packing And Logistics",
+                "Physical Move", "Go-Live", "Closure"]
+    )
+    return PlanWithPhases(
+        workflow_definition=wd,
+        tasks=[
+            Task(id="task-1", description="Confirm move date and sign lease",
+                 phase="Preparation", expected_outputs=["signed lease", "confirmed move-in date"],
+                 recommended_tools=[], dependencies=[], requires_approval=True),
+            Task(id="task-2", description="Notify all employees of the relocation",
+                 phase="Preparation", expected_outputs=["employee announcement"],
+                 recommended_tools=["document_generator"], dependencies=["task-1"],
+                 requires_approval=True),
+            Task(id="task-3", description="Validate VPN at the new site (ADVANCED IT)",
+                 phase="Infrastructure Setup", expected_outputs=["VPN validation results"],
+                 recommended_tools=["code_executor"], dependencies=["task-1"],
+                 requires_approval=True),
+            Task(id="task-4", description="Produce the relocation closure report",
+                 phase="Closure", expected_outputs=["closure_report.md"],
+                 recommended_tools=["document_generator"], dependencies=["task-3"],
+                 requires_approval=False),
+        ],
+    )
+
+
+_VPN_TEST_CODE = """\
+# Simulated VPN reachability check at the new office site.
+sites = {"gw-velazquez-25": 18, "dns-primary": 9, "file-server": 22}
+print("VPN connectivity check (new site):")
+all_ok = True
+for host, latency_ms in sites.items():
+    ok = latency_ms < 50
+    all_ok = all_ok and ok
+    print(f"  [{'OK ' if ok else 'FAIL'}] {host:20s} {latency_ms:3d} ms")
+print()
+print("Result:", "VPN READY" if all_ok else "VPN DEGRADED")
+"""
+
+
+async def run_skill_dry_simulation(job_description: str, skill_name: str) -> None:
+    """
+    Demonstrate the SKILL-DRIVEN planning path without any API calls.
+
+    Shows, in order:
+      1. The Option-B skill catalog the Orchestrator sees every turn.
+      2. load_skill activating a procedure (mechanics, not an LLM).
+      3. The skill body now present in the Orchestrator's dynamic instructions.
+      4. The same body reaching the Planner's prompt (what shapes the plan).
+      5. A scripted relocation plan + a couple of real tool executions, proving
+         the downstream flow is unchanged.
+    """
+    sys.path.insert(0, ".")
+    from main import create_new_job
+    from models.job import JobStatus, SystemPhase
+    from models.plan import TaskStatus
+    from models.hitl import HitlGate
+    from coworker_agents.orchestrator import _build_instructions
+    from coworker_agents.planner import PlannerAgent
+
+    console.print(Panel(
+        "[bold]Coworker3 — Skill-Driven Planning[/bold]  [dim](DRY RUN)[/dim]\n"
+        f"[dim]No API calls. Demonstrates the skills system end to end with the "
+        f"'{skill_name}' skill.[/dim]",
+        expand=False,
+    ))
+
+    # ── Stage 1: Initialise + show the catalog ───────────────────────────────
+    section("1 · Job Initialisation")
+    user_says(job_description)
+    job_state = create_new_job(job_description)
+    job_state.status = JobStatus.PLANNING
+    ctx = _build_dry_context(job_state)
+    ctx.save()
+    agent_says("System", f"Session created: `{job_state.job_id}`")
+
+    if ctx.skill_registry is None or skill_name not in ctx.skill_registry:
+        available = ", ".join(ctx.skill_registry.names()) if ctx.skill_registry else "(none)"
+        console.print(f"[red]Skill {skill_name!r} not found. Available: {available}[/red]")
+        return
+
+    section("2 · Skill Discovery  [Option-B catalog, injected every turn]")
+    agent_says("System",
+        "The Orchestrator's instructions automatically include this skill "
+        "catalog — no tool call needed to discover what's available:")
+    console.print(Panel(ctx.skill_registry.render_catalog(),
+                        title="[dim]injected into every system prompt[/dim]",
+                        border_style="dim"))
+    console.print()
+
+    # ── Stage 2: Orchestrator loads the matching skill ───────────────────────
+    section("3 · load_skill  [Orchestrator activates the procedure]")
+    matches = ctx.skill_registry.find_by_trigger(job_description)
+    match_note = (f"trigger match → {matches[0].name}" if matches
+                  else "no trigger match; loading by name")
+    agent_says("Orchestrator",
+        f"This job looks like an office relocation ({match_note}). "
+        f"I'll load the **{skill_name}** skill before planning so the plan "
+        f"follows the established methodology.")
+    body = ctx.activate_skill(skill_name)
+    ctx.save()
+    console.print(f"  [green]>> load_skill({skill_name!r}) — {len(body)} chars activated[/green]")
+    console.print(f"  [dim]active_skills: {list(ctx.active_skills)} | "
+                  f"persisted on job_state: {ctx.job_state.active_skill_names}[/dim]\n")
+
+    # ── Stage 3: Prove the body reaches both prompts ─────────────────────────
+    section("4 · Where the skill goes  [the two injection points]")
+
+    class _W:  # minimal RunContextWrapper stand-in
+        context = ctx
+    instructions = _build_instructions(_W(), object())
+    has_catalog = "AVAILABLE SKILLS" in instructions
+    has_body = "ACTIVE SKILL PROCEDURES" in instructions and "Phase 6 — Closure" in instructions
+    console.print(f"  Orchestrator dynamic instructions → catalog: "
+                  f"[{'green' if has_catalog else 'red'}]{has_catalog}[/] · "
+                  f"full procedure: [{'green' if has_body else 'red'}]{has_body}[/]")
+
+    planner = PlannerAgent.__new__(PlannerAgent)
+    planner_prompt = planner._compose_prompt(
+        job_description, rag_context=None, skill_bodies=list(ctx.active_skills.values()))
+    in_planner = "ACTIVE SKILL PROCEDURES" in planner_prompt and "Infrastructure Setup" in planner_prompt
+    console.print(f"  Planner prompt (create_plan) → carries procedure: "
+                  f"[{'green' if in_planner else 'red'}]{in_planner}[/]\n")
+    console.print(Panel(planner_prompt[:600] + "\n[...]",
+                        title="[dim]Planner prompt head (skill-prefixed)[/dim]",
+                        border_style="dim"))
+    console.print()
+
+    # ── Stage 4: Plan (scripted) + approval ──────────────────────────────────
+    section("5 · Plan Generation  [skill-shaped — 6 relocation phases]")
+    plan = _make_scripted_relocation_plan()
+    ctx.job_state.plan = plan
+    ctx.job_state.workflow_definition = plan.workflow_definition
+    ctx.job_state.current_domain_phase = plan.workflow_definition.phases[0]
+    ctx.job_state.transition_to(SystemPhase.PLANNING)
+    ctx.job_state.transition_to(SystemPhase.AWAITING_PLAN_APPROVAL)
+    ctx.job_state.awaiting_hitl_approval = True
+    ctx.job_state.pending_gate_id = "plan-approval"
+    ctx.save()
+    show_plan(plan)
+    agent_says("Orchestrator",
+        "The plan follows the loaded methodology: the 6 relocation phases, with "
+        "the ADVANCED-IT VPN-validation task included. **Do you approve?**")
+    user_says("/approve")
+    ctx.job_state.awaiting_hitl_approval = False
+    ctx.job_state.pending_gate_id = None
+    ctx.job_state.transition_to(SystemPhase.EXECUTING)
+    ctx.job_state.status = JobStatus.IN_PROGRESS
+    ctx.save()
+
+    # ── Stage 5: Execute one manual-output + one code + one doc task ──────────
+    section("6 · Execution  [manual output · tool · doc — abridged]")
+
+    # task-1 manual output (no tool)
+    t1 = plan.get_task("task-1")
+    t1.status = TaskStatus.IN_PROGRESS
+    agent_says("Orchestrator",
+        "**task-1** (Confirm move date) has no automated tool — pausing for your input.")
+    manual = ("Lease signed. Confirmed move-in date: 2026-07-15. "
+              "Landlord reference VLZ-25-2026-0714.")
+    user_says(f"(provides) {manual}")
+    t1.result = manual
+    ctx.retriever.ingest(manual, source="manual_output:task-1")
+    t1.status = TaskStatus.COMPLETED
+    ctx.job_state.completed_steps.append("task-1")
+    ctx.save()
+    agent_says("Orchestrator", "Manual output stored and ingested. task-1 complete.")
+
+    # task-3 code execution (skip task-2 doc for brevity in narration)
+    plan.get_task("task-2").status = TaskStatus.COMPLETED
+    ctx.job_state.completed_steps.append("task-2")
+    ctx.job_state.advance_domain_phase()  # -> Infrastructure Setup
+    t3 = plan.get_task("task-3")
+    t3.status = TaskStatus.IN_PROGRESS
+    agent_says("Orchestrator", "**task-3**: Validating VPN at the new site...")
+    res = ctx.code_executor.run(_VPN_TEST_CODE)
+    show_tool_output("code_executor", _VPN_TEST_CODE, res.output)
+    t3.result = res.output.strip().splitlines()[-1] if res.output else "done"
+    t3.status = TaskStatus.COMPLETED
+    ctx.job_state.completed_steps.append("task-3")
+    ctx.save()
+    agent_says("Orchestrator", "VPN validated. task-3 complete.")
+
+    # task-4 closure doc
+    for p in ("Packing And Logistics", "Physical Move", "Go-Live", "Closure"):
+        if ctx.job_state.current_domain_phase != p:
+            ctx.job_state.advance_domain_phase()
+    t4 = plan.get_task("task-4")
+    t4.status = TaskStatus.IN_PROGRESS
+    agent_says("Orchestrator", "**task-4**: Generating the closure report...")
+    doc = ctx.doc_generator.generate(
+        title="Office Relocation — Closure Report",
+        content=("## Summary\n\nRelocation to Calle Velázquez 25 completed.\n\n"
+                 f"- Move-in: 2026-07-15\n- VPN: validated\n- Phases: "
+                 f"{' → '.join(plan.workflow_definition.phases)}\n"),
+        filename="closure_report.md",
+    )
+    console.print(f"  [dim]>> document_generator[/dim]")
+    console.print(Panel(doc.output[:300], title="[dim]output[/dim]", border_style="dim"))
+    ctx.job_state.artifacts["closure_report.md"] = f"{ctx.config.output_dir}/closure_report.md"
+    t4.status = TaskStatus.COMPLETED
+    ctx.job_state.completed_steps.append("task-4")
+    ctx.job_state.status = JobStatus.COMPLETED
+    ctx.job_state.transition_to(SystemPhase.COMPLETED)
+    ctx.save()
+    agent_says("Orchestrator",
+        "task-4 complete. Relocation job finished — the plan and execution were "
+        f"driven by the **{skill_name}** skill throughout.")
+
+    # ── Stage 6: Final state ─────────────────────────────────────────────────
+    section("7 · Final Job State")
+    show_job_state(ctx.job_state)
+    console.print()
+    console.print(f"[dim]Active skills persisted on session: "
+                  f"{ctx.job_state.active_skill_names}[/dim]")
+    console.print(f"[green]Session saved:[/green] sessions/{ctx.job_state.job_id}.json")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # REAL-API simulation (original mode)
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -1031,19 +1265,37 @@ DEFAULT_JOB = (
     "run tests to verify correctness, and produce a Markdown documentation report."
 )
 
+DEFAULT_SKILL_JOB = (
+    "Plan an office relocation: move our Madrid office to Calle Velázquez 25 "
+    "(MEDIUM, ~60 employees, ADVANCED IT, FIXED_DATE 2026-07-15, HYBRID remote)."
+)
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Coworker3 workflow simulation")
     parser.add_argument("--dry-run", action="store_true",
                         help="Run without any API calls (scripted PlanWithPhases + real tools)")
-    parser.add_argument("--job", default=DEFAULT_JOB,
+    parser.add_argument("--job", default=None,
                         help="Job description to simulate")
+    parser.add_argument("--skill", nargs="?", const="plan_office_relocation", default=None,
+                        metavar="SKILL_NAME",
+                        help="Run the skill-driven planning simulation. Optionally name a "
+                             "skill (default: plan_office_relocation). Combine with --dry-run "
+                             "for a no-API demo; without --dry-run the real Orchestrator drives it.")
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_args()
-    if args.dry_run:
-        asyncio.run(run_dry_simulation(args.job))
+    if args.skill:
+        job = args.job or DEFAULT_SKILL_JOB
+        if args.dry_run:
+            asyncio.run(run_skill_dry_simulation(job, args.skill))
+        else:
+            # Live mode: build_system already wires the SkillRegistry, so the real
+            # Orchestrator sees the catalog and can call load_skill itself.
+            asyncio.run(run_live_simulation(job))
+    elif args.dry_run:
+        asyncio.run(run_dry_simulation(args.job or DEFAULT_JOB))
     else:
-        asyncio.run(run_live_simulation(args.job))
+        asyncio.run(run_live_simulation(args.job or DEFAULT_JOB))

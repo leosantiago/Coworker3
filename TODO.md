@@ -46,7 +46,7 @@
 - [x] Unit tests for `get_job_status`, `mark_task_complete` happy path, `advance_phase`
 
 ### Features
-- [ ] `--load-kb` directory support: ingest all supported files from a folder in one command
+- [x] `--load-kb` directory support: ingest all supported files from a folder in one command
 - [ ] Additional ingestion formats: `.csv`, `.html`, `.xlsx` (via `openpyxl`)
 - [ ] `submit_manual_output` LLM-based validation: use a lightweight model call to semantically verify the user's response covers all `expected_outputs`, not just keyword matching
 - [ ] `/phase` CLI slash command: display domain phase summary directly (currently only via `/status` or asking the Orchestrator)

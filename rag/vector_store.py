@@ -114,6 +114,17 @@ class ChromaVectorStore:
         """Return the number of documents in the collection."""
         return self._collection.count()
 
+    def list_sources(self) -> dict[str, int]:
+        """Return a mapping of source name → chunk count for this collection."""
+        if self._collection.count() == 0:
+            return {}
+        result = self._collection.get(include=["metadatas"])
+        counts: dict[str, int] = {}
+        for metadata in result["metadatas"]:
+            source = (metadata or {}).get("source", "<unknown>")
+            counts[source] = counts.get(source, 0) + 1
+        return counts
+
     # ──────────────────────────────────────────────
     # Admin
     # ──────────────────────────────────────────────

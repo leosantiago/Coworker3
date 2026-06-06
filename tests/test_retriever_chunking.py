@@ -176,3 +176,113 @@ def test_document_count_delegates_to_store():
     r = _make_retriever()
     r._store.count.return_value = 42
     assert r.document_count() == 42
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Shared store — cross-job knowledge base
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _make_retriever_with_shared(
+    chunk_size: int = 100, chunk_overlap: int = 10
+) -> Retriever:
+    """Retriever with mocked embedder, primary store, and shared store."""
+    embedder = MagicMock()
+    embedder.embed.return_value = [0.1] * 10
+    embedder.embed_batch.return_value = [[0.1] * 10]
+
+    primary = MagicMock()
+    primary.count.return_value = 0
+    shared = MagicMock()
+    shared.count.return_value = 0
+
+    return Retriever(
+        embedding_service=embedder,
+        vector_store=primary,
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
+        shared_store=shared,
+    )
+
+
+def _stored_doc(text: str, source: str, distance: float):
+    """Build a mock StoredDocument-like return value for store.search()."""
+    doc = MagicMock()
+    doc.text = text
+    doc.metadata = {"source": source}
+    doc.distance = distance
+    return doc
+
+
+def test_retrieve_returns_empty_when_both_stores_empty():
+    r = _make_retriever_with_shared()
+    r._store.count.return_value = 0
+    r._shared_store.count.return_value = 0
+    assert r.retrieve("any query") == []
+
+
+def test_retrieve_queries_shared_when_primary_empty():
+    r = _make_retriever_with_shared()
+    r._store.count.return_value = 0
+    r._shared_store.count.return_value = 3
+    r._shared_store.search.return_value = [_stored_doc("shared text", "global.md", 0.2)]
+
+    docs = r.retrieve("query", top_k=3)
+
+    r._store.search.assert_not_called()
+    r._shared_store.search.assert_called_once()
+    assert len(docs) == 1
+    assert docs[0].source == "global.md"
+
+
+def test_retrieve_merges_by_ascending_distance():
+    r = _make_retriever_with_shared()
+    r._store.count.return_value = 2
+    r._shared_store.count.return_value = 2
+    r._store.search.return_value = [
+        _stored_doc("primary-A", "job.md", 0.30),
+        _stored_doc("primary-B", "job.md", 0.50),
+    ]
+    r._shared_store.search.return_value = [
+        _stored_doc("shared-A", "global.md", 0.10),
+        _stored_doc("shared-B", "global.md", 0.40),
+    ]
+
+    docs = r.retrieve("query", top_k=4)
+
+    # Should be sorted by ascending distance regardless of source store
+    assert [d.score for d in docs] == [0.10, 0.30, 0.40, 0.50]
+    assert [d.source for d in docs] == ["global.md", "job.md", "global.md", "job.md"]
+
+
+def test_retrieve_respects_top_k_after_merge():
+    r = _make_retriever_with_shared()
+    r._store.count.return_value = 2
+    r._shared_store.count.return_value = 2
+    r._store.search.return_value = [
+        _stored_doc("primary-A", "job.md", 0.30),
+        _stored_doc("primary-B", "job.md", 0.50),
+    ]
+    r._shared_store.search.return_value = [
+        _stored_doc("shared-A", "global.md", 0.10),
+        _stored_doc("shared-B", "global.md", 0.40),
+    ]
+
+    docs = r.retrieve("query", top_k=2)
+
+    assert len(docs) == 2
+    assert [d.score for d in docs] == [0.10, 0.30]
+
+
+def test_document_count_sums_primary_and_shared():
+    r = _make_retriever_with_shared()
+    r._store.count.return_value = 7
+    r._shared_store.count.return_value = 13
+    assert r.document_count() == 20
+
+
+def test_ingest_writes_only_to_primary_not_shared():
+    r = _make_retriever_with_shared(chunk_size=200)
+    r.ingest("Some text to ingest.", source="test")
+    r._store.add_batch.assert_called_once()
+    r._shared_store.add_batch.assert_not_called()

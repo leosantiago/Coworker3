@@ -46,6 +46,22 @@ class Config(BaseSettings):
         default="output",
         description="Directory where generated documents are saved.",
     )
+    skills_dir: str = Field(
+        default="skills",
+        description="Directory holding skill .md files (procedural knowledge).",
+    )
+
+    # ── Skills ──────────────────────────────────────────────────────────────
+    skills_enabled: bool = Field(
+        default=True,
+        description="Toggle the skills system on/off. When False, no skill "
+                    "catalog is injected and the skill tools become no-ops.",
+    )
+    max_active_skills: int = Field(
+        default=3,
+        description="Maximum number of skills whose full body may be loaded into "
+                    "the Orchestrator context simultaneously (prompt-budget guard).",
+    )
 
     # ── ChromaDB ────────────────────────────────────────────────────────────
     chroma_persist_dir: str = Field(
@@ -55,6 +71,14 @@ class Config(BaseSettings):
     chroma_collection_prefix: str = Field(
         default="coworker_",
         description="Prefix added to ChromaDB collection names.",
+    )
+    chroma_shared_collection: str = Field(
+        default="shared",
+        description=(
+            "Suffix for the cross-job shared Chroma collection. Documents ingested "
+            "via --load-kb-global land here and are visible to every job alongside "
+            "its own per-job collection. Full name: <prefix><suffix>."
+        ),
     )
 
     # ── RAG ─────────────────────────────────────────────────────────────────
